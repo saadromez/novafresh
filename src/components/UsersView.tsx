@@ -136,10 +136,15 @@ export default function UsersView({ currentUser }: any) {
     } else if (roleName === 'Admin') {
       perms = ALL_SYSTEM_PERMISSIONS.map(p => p.key);
     }
+    const isSup = roleName.trim().toLowerCase() === 'supervisor';
+    const nextBranch = (isSup && (!newUser.branch_id || newUser.branch_id.toUpperCase() === 'ALL'))
+      ? (branches[0]?.id || 'BR-MAIN')
+      : newUser.branch_id;
     setNewUser({
       ...newUser,
       role: roleName,
-      permissions: perms
+      permissions: perms,
+      branch_id: nextBranch
     });
   };
 
@@ -150,6 +155,13 @@ export default function UsersView({ currentUser }: any) {
       return;
     }
     if (!newUser.username || !newUser.pin) return;
+    if (newUser.role?.trim().toLowerCase() === 'supervisor') {
+      const assigned = String(newUser.branch_id || '').split(',').map(b => b.trim()).filter(b => b && b.toUpperCase() !== 'ALL');
+      if (assigned.length === 0) {
+        alert('Branch Assignment Required: Supervisor accounts must be assigned to specific branch(es), not ALL branches.');
+        return;
+      }
+    }
 
     try {
       if (editMode) {
@@ -290,10 +302,14 @@ export default function UsersView({ currentUser }: any) {
     }
   };
 
-  // Terminals available for currently selected branch
-  const availableTerminalsForBranch = newUser.branch_id === 'ALL'
+  // Terminals available for currently selected branch(es)
+  const selectedUserBranches = String(newUser.branch_id || 'ALL')
+    .split(',')
+    .map(b => b.trim())
+    .filter(Boolean);
+  const availableTerminalsForBranch = (!newUser.branch_id || selectedUserBranches.some(b => b.toUpperCase() === 'ALL'))
     ? terminals
-    : terminals.filter(t => t.branch_id === newUser.branch_id);
+    : terminals.filter(t => selectedUserBranches.includes(t.branch_id));
 
   return (
     <div className="p-6 max-w-6xl mx-auto space-y-6">
@@ -428,17 +444,60 @@ export default function UsersView({ currentUser }: any) {
 
                   {/* Branch Assignment */}
                   <div>
-                    <label className="block text-xs font-bold text-gray-600 mb-1.5">Allowed Branch *</label>
+                    <label className="block text-xs font-bold text-gray-600 mb-1.5">
+                      Allowed Branch * {newUser.role?.trim().toLowerCase() === 'supervisor' && <span className="text-amber-700">(Restricted)</span>}
+                    </label>
                     <select
                       className="w-full border border-gray-200 rounded-xl px-4 py-2.5 outline-none font-bold text-sm bg-white focus:border-brand-primary focus:ring-2 focus:ring-brand-primary/20"
-                      value={newUser.branch_id || 'ALL'}
-                      onChange={e => setNewUser({ ...newUser, branch_id: e.target.value })}
+                      value={selectedUserBranches.length > 1 ? '' : (newUser.branch_id || 'ALL')}
+                      onChange={e => {
+                        if (e.target.value) setNewUser({ ...newUser, branch_id: e.target.value });
+                      }}
                     >
-                      <option value="ALL">🏢 ALL Branches (Any Branch)</option>
+                      {newUser.role?.trim().toLowerCase() !== 'supervisor' && (
+                        <option value="ALL">🏢 ALL Branches (Any Branch)</option>
+                      )}
+                      {selectedUserBranches.length > 1 && (
+                        <option value="">Multiple Branches ({selectedUserBranches.length} assigned)</option>
+                      )}
                       {branches.map(b => (
                         <option key={b.id} value={b.id}>{b.name} ({b.id})</option>
                       ))}
                     </select>
+                    {branches.length > 1 && (
+                      <div className="flex flex-wrap gap-1.5 mt-2">
+                        {branches.map(b => {
+                          const isChecked = selectedUserBranches.includes(b.id);
+                          return (
+                            <button
+                              key={b.id}
+                              type="button"
+                              onClick={() => {
+                                const cur = selectedUserBranches.filter(x => x.toUpperCase() !== 'ALL');
+                                const next = cur.includes(b.id)
+                                  ? cur.filter(x => x !== b.id)
+                                  : [...cur, b.id];
+                                if (next.length === 0) {
+                                  setNewUser({
+                                    ...newUser,
+                                    branch_id: newUser.role?.trim().toLowerCase() === 'supervisor' ? b.id : 'ALL'
+                                  });
+                                } else {
+                                  setNewUser({ ...newUser, branch_id: next.join(', ') });
+                                }
+                              }}
+                              className={`px-2 py-0.5 rounded-md text-[11px] font-bold border transition-all ${
+                                isChecked
+                                  ? 'bg-emerald-600 text-white border-emerald-600'
+                                  : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100'
+                              }`}
+                            >
+                              {b.name}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -649,9 +708,10 @@ export default function UsersView({ currentUser }: any) {
                 <tbody className="divide-y divide-gray-100 text-sm">
                   {users.map(u => {
                     const perms = typeof u.permissions === 'string' ? JSON.parse(u.permissions || '[]') : (u.permissions || []);
-                    const branchName = u.branch_id === 'ALL' || !u.branch_id
-                      ? 'ALL Branches'
-                      : (branches.find(b => b.id === u.branch_id)?.name || u.branch_id);
+                    const rawBranches = String(u.branch_id || '').split(',').map(s => s.trim()).filter(Boolean);
+                    const branchName = (rawBranches.length === 0 || rawBranches.some(b => b.toUpperCase() === 'ALL'))
+                      ? ((u.role || '').toLowerCase() === 'supervisor' ? 'Current Branch Only' : 'ALL Branches')
+                      : rawBranches.map(bid => branches.find(b => b.id === bid)?.name || bid).join(', ');
                     const terminalText = u.allowed_terminals === 'ALL' || !u.allowed_terminals
                       ? 'ALL Terminals'
                       : u.allowed_terminals.split(',').map((tid: string) => {

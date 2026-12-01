@@ -534,6 +534,8 @@ export async function initRemoteTables() {
     `);
 
     try { await p.query('ALTER TABLE novafreshmart_grn_items ADD COLUMN effective_cost DECIMAL(12,2) DEFAULT 0'); } catch(_) {}
+    try { await p.query('ALTER TABLE novafreshmart_grn_items ADD COLUMN expiry_date VARCHAR(50)'); } catch(_) {}
+    try { await p.query('ALTER TABLE novafreshmart_grn_items ADD COLUMN batch_no VARCHAR(100)'); } catch(_) {}
 
     // Customer Credit Accounts & Credit Transactions
     await p.query(`
@@ -596,6 +598,46 @@ export async function initRemoteTables() {
 
     try { await p.query('ALTER TABLE novafreshmart_inventory_ledger MODIFY COLUMN qty_change DECIMAL(12,4) NOT NULL DEFAULT 0'); } catch(e) {}
     try { await p.query('ALTER TABLE novafreshmart_inventory_ledger MODIFY COLUMN balance_after DECIMAL(12,4) NOT NULL DEFAULT 0'); } catch(e) {}
+
+    // Supplier Payments & Payables
+    await p.query(`
+      CREATE TABLE IF NOT EXISTS novafreshmart_supplier_payments (
+        id VARCHAR(64) PRIMARY KEY,
+        supplier_id VARCHAR(64) NOT NULL,
+        grn_id VARCHAR(64),
+        method VARCHAR(32) NOT NULL DEFAULT 'CASH',
+        amount DECIMAL(12,2) NOT NULL DEFAULT 0,
+        reference_no VARCHAR(100),
+        cheque_date VARCHAR(50),
+        notes TEXT,
+        status VARCHAR(32) DEFAULT 'CLEARED',
+        created_by VARCHAR(100),
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX idx_supplier (supplier_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+    `);
+
+    // Product Batches (Supports multiple cost prices, sale prices, and expiry dates per product)
+    await p.query(`
+      CREATE TABLE IF NOT EXISTS novafreshmart_product_batches (
+        id VARCHAR(64) PRIMARY KEY,
+        product_id VARCHAR(64) NOT NULL,
+        variant_id VARCHAR(64),
+        batch_no VARCHAR(100) NOT NULL,
+        mfg_date VARCHAR(50),
+        expiry_date VARCHAR(50),
+        stock DECIMAL(12,3) NOT NULL DEFAULT 0,
+        cost_price DECIMAL(12,2) NOT NULL DEFAULT 0,
+        price DECIMAL(12,2) DEFAULT 0,
+        wholesale_price DECIMAL(12,2) DEFAULT 0,
+        supplier_id VARCHAR(64),
+        grn_id VARCHAR(64),
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX idx_prod (product_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+    `);
 
     // Global Database Reset Events (Ensures resets propagate to all terminals and data never resurrects)
     await p.query(`

@@ -4,6 +4,7 @@ import { Search, Printer, Trash2, Calendar, Filter, Lock, Shield, ArrowLeft, Key
 import { Invoice } from './Invoice';
 import { isAgentRunning, printReceiptViaAgent } from '../lib/printAgent';
 import { formatSriLankaDateTime, formatReceiptDate } from '../utils/dateUtils';
+import { getAllowedBranchIds, isBranchAllowed } from '../utils/branchAccess';
 
 export default function SalesHistoryView({ currentUser, onClose }: any) {
   const [invoices, setInvoices] = useState<any[]>([]);
@@ -12,6 +13,7 @@ export default function SalesHistoryView({ currentUser, onClose }: any) {
   const [syncing, setSyncing] = useState(false);
   const [period, setPeriod] = useState('week');
   const [searchTerm, setSearchTerm] = useState('');
+  const [currentBranchId, setCurrentBranchId] = useState<string>('BR-MAIN');
   const [branches, setBranches] = useState<any[]>([]);
   const [selectedBranch, setSelectedBranch] = useState<string>('ALL');
   const [terminals, setTerminals] = useState<any[]>([]);
@@ -119,13 +121,32 @@ export default function SalesHistoryView({ currentUser, onClose }: any) {
     loadHistory();
   }, [period, selectedBranch, selectedTerminal]);
 
+  const allowedBranches = getAllowedBranchIds(currentUser, currentBranchId);
+
   const loadBranches = async () => {
     try {
+      let curBr = currentBranchId;
+      // @ts-ignore
+      if (window.db?.getSyncStatus) {
+        // @ts-ignore
+        const st = await window.db.getSyncStatus().catch(() => null);
+        if (st?.config?.current_branch_id) {
+          curBr = st.config.current_branch_id;
+          setCurrentBranchId(curBr);
+        }
+      }
+      const curAllowed = getAllowedBranchIds(currentUser, curBr);
+      if (curAllowed && curAllowed.length === 1) {
+        setSelectedBranch(curAllowed[0]);
+      }
       // @ts-ignore
       if (window.db?.getBranches) {
         // @ts-ignore
         const b = await window.db.getBranches();
-        setBranches(b || []);
+        const visible = curAllowed
+          ? (b || []).filter((br: any) => isBranchAllowed(currentUser, br.id, curBr))
+          : (b || []);
+        setBranches(visible);
       }
     } catch (_) {}
   };
@@ -136,7 +157,11 @@ export default function SalesHistoryView({ currentUser, onClose }: any) {
       if (window.db?.getTerminals) {
         // @ts-ignore
         const t = await window.db.getTerminals();
-        setTerminals(t || []);
+        const curAllowed = getAllowedBranchIds(currentUser, currentBranchId);
+        const visible = curAllowed
+          ? (t || []).filter((tm: any) => isBranchAllowed(currentUser, tm.branch_id, currentBranchId))
+          : (t || []);
+        setTerminals(visible);
       }
     } catch (_) {}
   };
@@ -416,7 +441,9 @@ export default function SalesHistoryView({ currentUser, onClose }: any) {
       (inv.branch_name || '').toLowerCase().includes(searchTerm.toLowerCase());
 
     const matchesTerminal = selectedTerminal === 'ALL' || String(inv.terminal_id || 'TERM-01').trim().toLowerCase() === selectedTerminal.trim().toLowerCase();
-    const matchesBranch = selectedBranch === 'ALL' || String(inv.branch_id || 'BR-MAIN').trim().toLowerCase() === selectedBranch.trim().toLowerCase();
+    const matchesBranch = (selectedBranch === 'ALL'
+      ? isBranchAllowed(currentUser, inv.branch_id, currentBranchId)
+      : String(inv.branch_id || 'BR-MAIN').trim().toLowerCase() === selectedBranch.trim().toLowerCase() && isBranchAllowed(currentUser, inv.branch_id, currentBranchId));
     return matchesSearch && matchesTerminal && matchesBranch;
   });
 
@@ -533,14 +560,17 @@ export default function SalesHistoryView({ currentUser, onClose }: any) {
         <div className="flex flex-wrap items-center gap-3">
           {/* Branch Filter Selector */}
           <select 
-            className="bg-white border border-gray-200 rounded-xl px-3 py-2 font-bold text-xs outline-none focus:border-brand-primary cursor-pointer shadow-xs text-slate-800" 
-            value={selectedBranch} 
+            className="bg-white border border-gray-200 rounded-xl px-3 py-2 font-bold text-xs outline-none focus:border-brand-primary cursor-pointer shadow-xs text-slate-800 disabled:opacity-80" 
+            value={selectedBranch}
+            disabled={allowedBranches?.length === 1}
             onChange={(e) => {
               setSelectedBranch(e.target.value);
               setSelectedTerminal('ALL');
             }}
           >
-            <option value="ALL">🏢 All Branches</option>
+            {(!allowedBranches || allowedBranches.length > 1) && (
+              <option value="ALL">{allowedBranches ? '🏢 All Assigned Branches' : '🏢 All Branches'}</option>
+            )}
             {branches.map(b => (
               <option key={b.id} value={b.id}>{b.name} ({b.id})</option>
             ))}

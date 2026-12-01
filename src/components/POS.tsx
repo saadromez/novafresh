@@ -220,6 +220,8 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
   const [showShortcutsHelp, setShowShortcutsHelp] = useState(false);
 
   // Modals & Popups
+  const [batchModalProduct, setBatchModalProduct] = useState<{ product: any; activeBatches: any[]; isScanned: boolean; quantity: number } | null>(null);
+  const [batchSelectedIndex, setBatchSelectedIndex] = useState<number>(0);
   const [variantModalProduct, setVariantModalProduct] = useState<any | null>(null);
   const [weighedModalProduct, setWeighedModalProduct] = useState<any | null>(null);
   const [editingCartItem, setEditingCartItem] = useState<any | null>(null);
@@ -1009,7 +1011,7 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
       const isOtherInput = activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA') && !isSearchInput;
 
       // If user is focused on a specific popup dialog input (quantity dialog, discount dialog, custom item, etc.)
-      if (isOtherInput && (quantityModalProduct || quantityModalCartItem || discountModalItem || showBillDiscountModal || showCustomItemModal)) {
+      if (batchModalProduct || (isOtherInput && (quantityModalProduct || quantityModalCartItem || discountModalItem || showBillDiscountModal || showCustomItemModal))) {
         return;
       }
 
@@ -1042,7 +1044,41 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
 
     window.addEventListener('keydown', handleBarcodeInput, true);
     return () => window.removeEventListener('keydown', handleBarcodeInput, true);
-  }, [products, pricingType, isLocked, showShiftHandover, quantityModalProduct, quantityModalCartItem, discountModalItem, showBillDiscountModal, showCustomItemModal, search]);
+  }, [products, pricingType, isLocked, showShiftHandover, batchModalProduct, quantityModalProduct, quantityModalCartItem, discountModalItem, showBillDiscountModal, showCustomItemModal, search]);
+
+  // Keyboard shortcuts for Batch Selector Modal (1-9, Arrows, Enter, Escape)
+  useEffect(() => {
+    if (!batchModalProduct) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const list = batchModalProduct.activeBatches || [];
+      if (list.length === 0) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setBatchModalProduct(null);
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setBatchSelectedIndex(prev => (prev + 1) % list.length);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setBatchSelectedIndex(prev => (prev - 1 + list.length) % list.length);
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        const chosen = list[batchSelectedIndex] || list[0];
+        if (chosen) handleSelectBatch(chosen);
+      } else if (/^[1-9]$/.test(e.key)) {
+        const idx = Number(e.key) - 1;
+        if (idx >= 0 && idx < list.length) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleSelectBatch(list[idx]);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [batchModalProduct, batchSelectedIndex, pricingType]);
 
   // Focus effect for manual quantity dialog
   useEffect(() => {
@@ -1074,7 +1110,74 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
     }
   }, [showBillDiscountModal]);
 
+  const getActiveProductBatches = (prod: any): any[] => {
+    const raw = Array.isArray(prod?.batches) ? prod.batches : [];
+    return raw
+      .filter((b: any) => Number(b.stock || 0) > 0)
+      .sort((a: any, b: any) => {
+        const aExp = a.expiry_date && String(a.expiry_date).trim() !== '' ? String(a.expiry_date).trim() : '9999-12-31';
+        const bExp = b.expiry_date && String(b.expiry_date).trim() !== '' ? String(b.expiry_date).trim() : '9999-12-31';
+        if (aExp !== bExp) return aExp < bExp ? -1 : 1;
+        return Number(a.id || 0) - Number(b.id || 0);
+      });
+  };
+
+  const getBatchSellingPrice = (batch: any, prod: any, mode: 'retail' | 'wholesale'): number => {
+    if (mode === 'wholesale') {
+      if (Number(batch?.wholesale_price || 0) > 0) return Number(batch.wholesale_price);
+      if (Number(batch?.price || 0) > 0) return Number(batch.price);
+      return getActiveProductPrice(prod, 'wholesale');
+    }
+    if (Number(batch?.price || 0) > 0) return Number(batch.price);
+    return getActiveProductPrice(prod, 'retail');
+  };
+
+  const handleSelectBatch = (batch: any) => {
+    if (!batchModalProduct) return;
+    const { product, isScanned, quantity } = batchModalProduct;
+    const retailPrice = Number(batch.price || 0) > 0 ? Number(batch.price) : Number(product.price || 0);
+    const wholesalePrice = Number(batch.wholesale_price || 0) > 0 ? Number(batch.wholesale_price) : Number(product.wholesale_price || 0);
+    const expiryForLine = batch.expiry_date && String(batch.expiry_date).trim() !== '' ? batch.expiry_date : product.expiry_date;
+    setBatchModalProduct(null);
+    handleAddToCart({
+      ...product,
+      batchId: batch.id,
+      batchNo: batch.batch_no,
+      batchStock: Number(batch.stock || 0),
+      expiry_date: expiryForLine,
+      price: retailPrice,
+      wholesale_price: wholesalePrice,
+      cost_price: Number(batch.cost_price || 0) > 0 ? Number(batch.cost_price) : product.cost_price,
+    }, isScanned, quantity);
+  };
+
   const handleAddToCart = (product: any, isScanned: boolean = false, quantity: number = 1, customPrice?: number) => {
+    // Check if product has multiple active stock batches with DIFFERENT selling prices
+    if (!product.has_variants && !product.batchId && customPrice === undefined) {
+      const activeBatches = getActiveProductBatches(product);
+      if (activeBatches.length > 0) {
+        const distinctPrices = new Set(activeBatches.map(b => getBatchSellingPrice(b, product, pricingType)));
+        if (activeBatches.length > 1 && distinctPrices.size > 1) {
+          setBatchModalProduct({ product, activeBatches, isScanned, quantity });
+          setBatchSelectedIndex(0);
+          playBeep(1500, 0.05);
+          return;
+        }
+        // Single active price across rack batches: proceed seamlessly without interrupting cashier (backend auto-deducts FEFO)
+        const leadBatch = activeBatches[0];
+        const leadRetail = Number(leadBatch.price || 0) > 0 ? Number(leadBatch.price) : Number(product.price || 0);
+        const leadWholesale = Number(leadBatch.wholesale_price || 0) > 0 ? Number(leadBatch.wholesale_price) : Number(product.wholesale_price || 0);
+        const leadExpiry = leadBatch.expiry_date && String(leadBatch.expiry_date).trim() !== '' ? leadBatch.expiry_date : product.expiry_date;
+        product = {
+          ...product,
+          price: leadRetail,
+          wholesale_price: leadWholesale,
+          expiry_date: leadExpiry,
+          ...(activeBatches.length === 1 ? { batchId: leadBatch.id, batchNo: leadBatch.batch_no, batchStock: Number(leadBatch.stock || 0) } : {})
+        };
+      }
+    }
+
     // Expiry check & warning
     if (product.expiry_date) {
       const expTime = new Date(product.expiry_date).getTime();
@@ -1095,7 +1198,8 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
       return;
     }
     const isScaleOrWeighed = Boolean(product.is_scale_item) || isWeighedOrVolumeUnit(product.unit);
-    if (product.stock <= 0 && !isScaleOrWeighed) {
+    const effectiveStock = product.batchStock !== undefined ? Number(product.batchStock) : Number(product.stock);
+    if (effectiveStock <= 0 && !isScaleOrWeighed) {
       if (!confirm(`Item "${product.name}" is out of stock. Add to cart anyway?`)) return;
     }
     if (isScaleOrWeighed) {
@@ -1217,6 +1321,13 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
         if (item.is_custom || item.is_return) return;
         const prod = products.find(p => p.id === item.id);
         if (prod) {
+          if (item.batchId && Array.isArray(prod.batches)) {
+            const matchedBatch = prod.batches.find((b: any) => Number(b.id) === Number(item.batchId));
+            if (matchedBatch) {
+              cart.updatePrice(item.cartId, getBatchSellingPrice(matchedBatch, prod, newType));
+              return;
+            }
+          }
           const targetPrice = getActiveProductPrice(prod, newType);
           cart.updatePrice(item.cartId, targetPrice);
         }
@@ -2455,6 +2566,11 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
                             <Sparkles size={9} /> Custom
                           </span>
                         )}
+                        {item.batchNo && item.quantity > 0 && (
+                          <span className="text-[9px] bg-sky-100 text-sky-800 font-bold px-1.5 py-0.2 rounded border border-sky-200 shrink-0">
+                            {item.batchNo}
+                          </span>
+                        )}
                         {item.expiry_date && (() => {
                           const expTime = new Date(item.expiry_date).getTime();
                           const nowTime = new Date().setHours(0, 0, 0, 0);
@@ -3035,6 +3151,86 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
         </div>
       )}
 
+      {/* ════════ BATCH / PRICE TIER SELECTOR MODAL ════════ */}
+      {batchModalProduct && createPortal(
+        <div
+          className="fixed inset-0 z-[99999] bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setBatchModalProduct(null)}
+        >
+          <div
+            className="bg-white border border-slate-200 rounded-3xl w-full max-w-md shadow-2xl p-6 flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex justify-between items-start pb-3 border-b border-slate-100">
+              <div className="min-w-0 flex-1">
+                <span className="text-[10px] font-black uppercase tracking-wider text-sky-700 bg-sky-50 px-2 py-0.5 rounded-md">
+                  Select Stock Batch / Price ({pricingType === 'wholesale' ? 'Wholesale' : 'Retail'})
+                </span>
+                <h3 className="text-base font-black text-slate-900 mt-1 truncate">
+                  {batchModalProduct.product?.name}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Multiple prices/batches are currently on the rack. Press <kbd className="px-1.5 py-0.5 bg-slate-100 rounded border border-slate-300 text-[10px] font-bold">1-{Math.min(9, batchModalProduct.activeBatches.length)}</kbd> or <kbd className="px-1.5 py-0.5 bg-slate-100 rounded border border-slate-300 text-[10px] font-bold">Enter</kbd>.
+                </p>
+              </div>
+              <button
+                onClick={() => setBatchModalProduct(null)}
+                className="text-slate-400 hover:text-rose-500 p-1 rounded-lg transition-colors"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-2 max-h-80 overflow-y-auto pr-1">
+              {batchModalProduct.activeBatches.map((b: any, idx: number) => {
+                const sellPrice = getBatchSellingPrice(b, batchModalProduct.product, pricingType);
+                const isSelected = idx === batchSelectedIndex;
+                const expText = b.expiry_date && String(b.expiry_date).trim() !== '' ? String(b.expiry_date).split(/[T ]/)[0] : 'No Expiry';
+                return (
+                  <button
+                    key={b.id || idx}
+                    type="button"
+                    onClick={() => handleSelectBatch(b)}
+                    onMouseEnter={() => setBatchSelectedIndex(idx)}
+                    className={`w-full text-left p-3.5 rounded-2xl border-2 transition-all flex items-center justify-between gap-3 ${
+                      isSelected
+                        ? 'border-emerald-500 bg-emerald-50/70 shadow-sm'
+                        : 'border-slate-200 bg-white hover:border-emerald-300'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className={`w-5 h-5 rounded-md text-[11px] font-black flex items-center justify-center shrink-0 ${
+                          isSelected ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-700'
+                        }`}>
+                          {idx + 1}
+                        </span>
+                        <span className="font-bold text-slate-900 text-sm truncate">{b.batch_no || `Batch #${b.id}`}</span>
+                        {idx === 0 && (
+                          <span className="text-[9px] font-black uppercase bg-amber-100 text-amber-800 px-1.5 py-0.5 rounded">
+                            Oldest / FEFO
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-3 mt-1 text-xs text-slate-500 font-medium pl-7">
+                        <span>Qty: <strong className="text-slate-800">{Number(b.stock || 0)}</strong> {batchModalProduct.product?.unit || 'pc'}</span>
+                        <span>•</span>
+                        <span>Exp: <strong className={expText === 'No Expiry' ? 'text-slate-400' : 'text-slate-800'}>{expText}</strong></span>
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <p className="text-[10px] font-bold text-slate-400 uppercase">Sell Price</p>
+                      <p className="text-base font-black text-emerald-700">Rs. {sellPrice.toFixed(2)}</p>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
+
       {/* ════════ MANUAL QUANTITY PROMPT MODAL ════════ */}
       {(quantityModalProduct || quantityModalCartItem) && createPortal(
         <div 
@@ -3059,8 +3255,8 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
                 </h3>
                 <p className="text-xs text-slate-500 font-medium">
                   Price: <strong className="text-slate-800">Rs. {Number(quantityModalCartItem?.price || quantityModalProduct?.price || 0).toFixed(2)}</strong> / {quantityModalCartItem?.unit || quantityModalProduct?.unit || 'pc'}
-                  {quantityModalProduct && Number(quantityModalProduct.stock) > 0 && (
-                    <span className="ml-2 text-slate-400">• Stock: {quantityModalProduct.stock}</span>
+                  {quantityModalProduct && Number(quantityModalProduct.batchStock ?? quantityModalProduct.stock) > 0 && (
+                    <span className="ml-2 text-slate-400">• Stock: {quantityModalProduct.batchStock ?? quantityModalProduct.stock}</span>
                   )}
                 </p>
               </div>

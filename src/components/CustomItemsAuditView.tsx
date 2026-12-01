@@ -3,6 +3,7 @@ import {
   Sparkles, Search, RefreshCw, Calendar, User, FileText, 
   Download, Tag, AlertCircle, ShoppingBag, ShieldCheck, ArrowUpDown
 } from 'lucide-react';
+import { isBranchAllowed } from '../utils/branchAccess';
 
 interface CustomBillItem {
   id: number;
@@ -23,6 +24,7 @@ export default function CustomItemsAuditView({ currentUser }: { currentUser?: an
   const [items, setItems] = useState<CustomBillItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
+  const [currentBranchId, setCurrentBranchId] = useState('BR-MAIN');
   const [selectedBranch, setSelectedBranch] = useState('ALL');
   const [dateFilter, setDateFilter] = useState<'all' | 'today' | 'week' | 'month'>('all');
 
@@ -33,6 +35,12 @@ export default function CustomItemsAuditView({ currentUser }: { currentUser?: an
   const loadItems = async () => {
     setLoading(true);
     try {
+      // @ts-ignore
+      if (window.db?.getSyncStatus) {
+        // @ts-ignore
+        const st = await window.db.getSyncStatus().catch(() => null);
+        if (st?.config?.current_branch_id) setCurrentBranchId(st.config.current_branch_id);
+      }
       // @ts-ignore
       if (window.db?.getCustomBillItems) {
         // @ts-ignore
@@ -47,6 +55,7 @@ export default function CustomItemsAuditView({ currentUser }: { currentUser?: an
   };
 
   const filteredItems = items.filter(item => {
+    if (!isBranchAllowed(currentUser, item.branch_id, currentBranchId)) return false;
     const s = searchTerm.toLowerCase();
     const matchSearch = 
       item.item_name.toLowerCase().includes(s) ||

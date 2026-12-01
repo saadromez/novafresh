@@ -6,6 +6,7 @@ import {
   Building2, ChevronRight, CheckCircle, RefreshCw
 } from 'lucide-react';
 import { formatSriLankaDateTime } from '../utils/dateUtils';
+import { isBranchAllowed, isProductBranchAllowed } from '../utils/branchAccess';
 
 export type ReportType = 
   | 'fast_moving'
@@ -41,6 +42,7 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
   const [employees, setEmployees] = useState<any[]>([]);
   const [suppliers, setSuppliers] = useState<any[]>([]);
   const [purchaseOrders, setPurchaseOrders] = useState<any[]>([]);
+  const [grns, setGrns] = useState<any[]>([]);
   const [supplierPayments, setSupplierPayments] = useState<any[]>([]);
   const [promotions, setPromotions] = useState<any[]>([]);
   const [vouchers, setVouchers] = useState<any[]>([]);
@@ -84,18 +86,26 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
     setLoading(true);
     try {
       if (loadInvoices) loadInvoices();
+
+      let curBr = 'BR-MAIN';
+      try {
+        // @ts-ignore
+        const st = await (window.db?.getSyncStatus ? window.db.getSyncStatus() : null);
+        if (st?.config?.current_branch_id) curBr = st.config.current_branch_id;
+      } catch (_) {}
       
       // @ts-ignore
       const invData = await window.db.invoke('get-invoices');
-      setInvoices(invData || initialInvoices || []);
+      const rawInvs = invData || initialInvoices || [];
+      setInvoices(rawInvs.filter((inv: any) => isBranchAllowed(currentUser, inv.branch_id, curBr)));
 
       // @ts-ignore
       const movData = await window.db.invoke('get-inventory-movements', {});
-      setMovements(movData || []);
+      setMovements((movData || []).filter((m: any) => !m.branch_id || isBranchAllowed(currentUser, m.branch_id, curBr)));
 
       // @ts-ignore
       const uData = await window.db.invoke('get-users');
-      setStaffUsers(uData || []);
+      setStaffUsers((uData || []).filter((u: any) => isProductBranchAllowed(currentUser, u.branch_id, curBr)));
 
       // @ts-ignore
       const empData = await window.db.invoke('get-employees');
@@ -108,6 +118,10 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
       // @ts-ignore
       const poData = await window.db.invoke('get-pos');
       setPurchaseOrders(poData || []);
+
+      // @ts-ignore
+      const grnData = await window.db.invoke('get-grns');
+      setGrns(grnData || []);
 
       // @ts-ignore
       const payData = await window.db.invoke('get-supplier-payments');
@@ -464,25 +478,42 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
 
   // 8. Supplier Orders & Payables Report
   const supplierOrdersData = useMemo(() => {
+    const normSupId = (v: any) => Number(String(v || '').replace(/^SUP-/, '')) || 0;
+    const normPoId = (v: any) => Number(String(v || '').replace(/^PO-/, '')) || 0;
     return suppliers.map((s: any) => {
-      const pos = purchaseOrders.filter((po: any) => po.supplier_id === s.id);
-      const payments = supplierPayments.filter((sp: any) => sp.supplier_id === s.id);
-      const totalPoAmount = pos.reduce((sum: number, po: any) => sum + Number(po.total_amount || po.total_cost || 0), 0);
+      const sNum = normSupId(s.id);
+      const pos = purchaseOrders.filter((po: any) => normSupId(po.supplier_id) === sNum && !['DRAFT', 'REJECTED', 'CANCELLED'].includes(po.status));
+      const directGrns = grns.filter((g: any) => normSupId(g.supplier_id) === sNum && (!g.po_id || Number(g.po_id) === 0) && g.status === 'APPROVED');
+      const payments = supplierPayments.filter((sp: any) => normSupId(sp.supplier_id) === sNum && (sp.status || 'CLEARED') !== 'BOUNCED');
+
+      const totalPoAmount = pos.reduce((sum: number, po: any) => {
+        const directPoAmt = Number(po.total_amount || po.total_cost || 0);
+        if (directPoAmt > 0) return sum + directPoAmt;
+        const poNum = normPoId(po.id);
+        const linkedGrnAmt = grns
+          .filter((g: any) => normPoId(g.po_id) === poNum && g.status === 'APPROVED')
+          .reduce((gs: number, g: any) => gs + Number(g.total_amount || g.total_cost || 0), 0);
+        return sum + linkedGrnAmt;
+      }, 0);
+
+      const totalDirectGrnAmount = directGrns.reduce((sum: number, g: any) => sum + Number(g.total_amount || g.total_cost || 0), 0);
+      const openingBalance = Number(s.opening_balance || 0);
       const totalPaid = payments.reduce((sum: number, pay: any) => sum + Number(pay.amount || 0), 0);
-      const balanceDue = totalPoAmount - totalPaid;
+      const balanceDue = openingBalance + totalPoAmount + totalDirectGrnAmount - totalPaid;
+
       return {
         id: s.id,
         name: s.name,
         contact: s.contact || 'N/A',
         phone: s.phone || s.contact || 'N/A',
-        poCount: pos.length,
-        totalPoAmount,
+        poCount: pos.length + directGrns.length,
+        totalPoAmount: totalPoAmount + totalDirectGrnAmount,
         totalPaid,
         balanceDue,
         status: balanceDue <= 0 ? 'Settled' : 'Payable Outstanding'
       };
     });
-  }, [suppliers, purchaseOrders, supplierPayments]);
+  }, [suppliers, purchaseOrders, grns, supplierPayments]);
 
   // 9. Promotions & Discounts Report
   const promotionsDiscountsData = useMemo(() => {

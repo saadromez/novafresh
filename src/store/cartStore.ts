@@ -16,6 +16,10 @@ export interface Product {
   plu?: string
   allow_price_override?: boolean | number
   expiry_date?: string
+  batches?: any[]
+  batchId?: number
+  batchNo?: string
+  batchStock?: number
 }
 
 export interface CartItem extends Product {
@@ -26,6 +30,9 @@ export interface CartItem extends Product {
   discountType?: 'percent' | 'fixed'
   variantId?: number
   variantName?: string
+  batchId?: number
+  batchNo?: string
+  batchStock?: number
   unit?: string
   is_custom?: boolean
   is_return?: boolean
@@ -115,8 +122,11 @@ export const useCartStore = create<CartStore>((set, get) => ({
   addItem: (product, variant = null, quantity = 1) => set((state) => {
     // Strictly convert quantity to Number to prevent any accidental string concatenation (e.g. '1' + 1 = '11')
     const qtyToAdd = Math.max(0.001, Number(quantity) || 1);
-    const existing = state.items.find(i => i.id === product.id && i.variantId === variant?.id);
-    const availableStock = variant ? Number(variant.stock) : Number(product.stock);
+    const reqBatchId = (product as any).batchId || null;
+    const existing = state.items.find(i => i.id === product.id && i.variantId === variant?.id && ((i.batchId || null) === reqBatchId));
+    const availableStock = variant
+      ? Number(variant.stock)
+      : ((product as any).batchStock !== undefined ? Number((product as any).batchStock) : Number(product.stock));
     
     if (existing) {
       const existingQty = Number(existing.quantity) || 0;
@@ -151,6 +161,9 @@ export const useCartStore = create<CartStore>((set, get) => ({
         discount: 0,
         variantId: variant?.id,
         variantName: variant?.name,
+        batchId: (product as any).batchId,
+        batchNo: (product as any).batchNo,
+        batchStock: (product as any).batchStock,
         stock: availableStock
       }]
     };

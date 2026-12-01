@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react'
 import SearchableSelect from './SearchableSelect'
+import { isBranchAllowed } from '../utils/branchAccess'
 
-export default function RestockModal({ supplier, products, onClose, onComplete }: any) {
+export default function RestockModal({ supplier, products, onClose, onComplete, currentUser }: any) {
   const [items, setItems] = useState<any[]>([])
   const [branches, setBranches] = useState<any[]>([])
   const [selectedBranch, setSelectedBranch] = useState<string>('BR-MAIN')
@@ -12,16 +13,23 @@ export default function RestockModal({ supplier, products, onClose, onComplete }
   const [salePrice, setSalePrice] = useState<string | number>('')
   const [wholesalePrice, setWholesalePrice] = useState<string | number>('')
   const [expiryDate, setExpiryDate] = useState('')
+  const [batchNo, setBatchNo] = useState('')
 
   useEffect(() => {
-    // @ts-ignore
-    if (window.db?.getBranches) {
+    Promise.all([
       // @ts-ignore
-      window.db.getBranches().then((b: any) => {
-        setBranches(b || []);
-        if (b && b.length > 0) setSelectedBranch(b[0].id);
-      });
-    }
+      window.db?.getBranches ? window.db.getBranches().catch(() => []) : Promise.resolve([]),
+      // @ts-ignore
+      window.db?.getSyncStatus ? window.db.getSyncStatus().catch(() => null) : Promise.resolve(null)
+    ]).then(([b, st]: any) => {
+      const curBr = st?.config?.current_branch_id || 'BR-MAIN';
+      const filteredB = currentUser
+        ? (b || []).filter((br: any) => isBranchAllowed(currentUser, br.id, curBr))
+        : (b || []);
+      setBranches(filteredB);
+      if (filteredB.length > 0) setSelectedBranch(filteredB[0].id);
+      else setSelectedBranch(curBr);
+    });
   }, []);
 
   const flattenedProducts = React.useMemo(() => {
@@ -60,21 +68,24 @@ export default function RestockModal({ supplier, products, onClose, onComplete }
     }
   }, [selectedProduct, flattenedProducts])
 
+  const buildItemRow = (prod: any) => ({
+    productId: prod.productId,
+    variantId: prod.variantId,
+    name: prod.name,
+    qtyReceived: Number(qty) || 0,
+    freeQty: Number(freeQty) || 0,
+    unitCost: Number(unitCost) || 0,
+    newSalePrice: Number(salePrice) || 0,
+    newWholesalePrice: Number(wholesalePrice) || 0,
+    expiryDate: expiryDate,
+    batchNo: batchNo.trim() || undefined
+  });
+
   const handleAddItem = (e: React.FormEvent) => {
     e.preventDefault()
     const prod = flattenedProducts.find((p: any) => p.id === selectedProduct)
     if (!prod) return
-    setItems([...items, {
-      productId: prod.productId,
-      variantId: prod.variantId,
-      name: prod.name,
-      qtyReceived: Number(qty) || 0,
-      freeQty: Number(freeQty) || 0,
-      unitCost: Number(unitCost) || 0,
-      newSalePrice: Number(salePrice) || 0,
-      newWholesalePrice: Number(wholesalePrice) || 0,
-      expiryDate: expiryDate
-    }])
+    setItems([...items, buildItemRow(prod)])
     setSelectedProduct('')
     setQty(1)
     setFreeQty(0)
@@ -82,6 +93,7 @@ export default function RestockModal({ supplier, products, onClose, onComplete }
     setSalePrice(0)
     setWholesalePrice(0)
     setExpiryDate('')
+    setBatchNo('')
   }
 
   const handleProcess = async () => {
@@ -90,17 +102,7 @@ export default function RestockModal({ supplier, products, onClose, onComplete }
     if (finalItems.length === 0 && selectedProduct) {
       const prod = flattenedProducts.find((p: any) => p.id === selectedProduct)
       if (prod && Number(qty) > 0) {
-        finalItems = [{
-          productId: prod.productId,
-          variantId: prod.variantId,
-          name: prod.name,
-          qtyReceived: Number(qty) || 0,
-          freeQty: Number(freeQty) || 0,
-          unitCost: Number(unitCost) || 0,
-          newSalePrice: Number(salePrice) || 0,
-          newWholesalePrice: Number(wholesalePrice) || 0,
-          expiryDate: expiryDate
-        }]
+        finalItems = [buildItemRow(prod)]
       }
     }
 
@@ -193,6 +195,10 @@ export default function RestockModal({ supplier, products, onClose, onComplete }
               <label className="text-xs font-semibold text-gray-600 mb-1 block">Expiry Date</label>
               <input type="date" className="w-full border border-gray-200 rounded-lg px-3 py-2 outline-none text-sm bg-gray-50" value={expiryDate} onChange={e => setExpiryDate(e.target.value)} />
             </div>
+            <div className="col-span-3 md:col-span-1">
+              <label className="text-xs font-semibold text-sky-700 mb-1 block">Batch No (Opt)</label>
+              <input type="text" placeholder="Auto" className="w-full border border-sky-200 rounded-lg px-3 py-2 outline-none text-sm bg-sky-50/40" value={batchNo} onChange={e => setBatchNo(e.target.value)} />
+            </div>
             <div className="col-span-6 mt-2">
               <button type="submit" className="w-full bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg py-2.5 text-sm font-bold transition-colors shadow-md shadow-emerald-700/20">Add to GRN</button>
             </div>
@@ -215,7 +221,15 @@ export default function RestockModal({ supplier, products, onClose, onComplete }
               <tbody className="text-sm font-medium text-brand-dark">
                 {items.map((it, idx) => (
                   <tr key={idx} className="border-b border-gray-50">
-                    <td className="p-3 font-semibold">{it.name}</td>
+                    <td className="p-3 font-semibold">
+                      <div>{it.name}</div>
+                      {(it.batchNo || it.expiryDate) && (
+                        <div className="text-[11px] text-gray-500 mt-0.5 flex gap-2">
+                          {it.batchNo && <span className="bg-sky-50 text-sky-700 px-1.5 py-0.5 rounded font-bold">{it.batchNo}</span>}
+                          {it.expiryDate && <span className="bg-rose-50 text-rose-700 px-1.5 py-0.5 rounded font-bold">Exp: {it.expiryDate}</span>}
+                        </div>
+                      )}
+                    </td>
                     <td className="p-3 text-center bg-gray-50 font-bold">{it.qtyReceived}</td>
                     <td className="p-3 text-center text-emerald-600">{it.freeQty}</td>
                     <td className="p-3 text-right text-gray-600">Rs. {Number(it.unitCost).toFixed(2)}</td>

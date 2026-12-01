@@ -305,6 +305,20 @@ export function initLocalSchema(db: Database.Database) {
   addColumnSafely('inventory_ledger', 'synced INTEGER DEFAULT 0');
   addColumnSafely('inventory_ledger', 'remote_id TEXT');
 
+  addColumnSafely('supplier_payments', 'grn_id INTEGER');
+  addColumnSafely('supplier_payments', 'notes TEXT');
+  addColumnSafely('supplier_payments', 'created_by TEXT');
+  addColumnSafely('supplier_payments', 'synced INTEGER DEFAULT 0');
+  addColumnSafely('supplier_payments', 'remote_id TEXT');
+  addColumnSafely('supplier_payments', 'updated_at TEXT');
+
+  addColumnSafely('product_batches', 'price REAL DEFAULT 0');
+  addColumnSafely('product_batches', 'wholesale_price REAL DEFAULT 0');
+  addColumnSafely('product_batches', 'grn_id INTEGER');
+  addColumnSafely('product_batches', 'created_at DATETIME DEFAULT CURRENT_TIMESTAMP');
+  addColumnSafely('product_batches', 'synced INTEGER DEFAULT 0');
+  addColumnSafely('product_batches', 'remote_id TEXT');
+
   db.exec(`
     CREATE TABLE IF NOT EXISTS session_transactions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -607,7 +621,7 @@ export async function pushUnsyncedData(db: Database.Database) {
           COALESCE(SUM(total), 0) as tot,
           COALESCE(SUM(CASE 
             WHEN UPPER(payment_method) = 'CASH' THEN total
-            WHEN cash_paid > 0 THEN MAX(0, cash_paid - change_returned)
+            WHEN cash_paid != 0 THEN (cash_paid - COALESCE(change_returned, 0))
             ELSE 0 
           END), 0) as cash,
           COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' THEN total ELSE card_paid END), 0) as card,
@@ -632,9 +646,15 @@ export async function pushUnsyncedData(db: Database.Database) {
       const cashIn = Number(txStats?.cash_in || sess.cash_in || 0);
       const cashOut = Number(txStats?.cash_out || sess.cash_out || 0);
 
-      // Opening Balance + Cash Sales + Cash In - Cash Out - Refunds = Expected Till Cash
-      const totalRefunds = Number(sess.total_refunds || 0);
-      const expectedCash = Number(sess.opening_cash || 0) + cashSales + cashIn - cashOut - totalRefunds;
+      // Expected Cash = Opening Float + Net Cash Sales (already net of change & cash refunds) + Cash In - Cash Out
+      const expectedCash = Number(sess.opening_cash || 0) + cashSales + cashIn - cashOut;
+      // Keep local session cache aligned with computed totals
+      try {
+        db.prepare(`
+          UPDATE sessions SET total_sales = ?, cash_sales = ?, card_sales = ?, other_sales = ?, cash_in = ?, cash_out = ?, expected_cash = ?
+          WHERE id = ?
+        `).run(totalSales, cashSales, cardSales, otherSales, cashIn, cashOut, expectedCash, sess.id);
+      } catch (_) {}
       // Discrepancy is only calculated when actual count is explicitly performed (not on auto-closed / uncounted shifts)
       const hasActualCount = sess.actual_cash != null && (Number(sess.actual_cash) > 0 || sess.is_audited || (sess.notes && sess.notes.includes('Audit')));
       const discrepancy = isOpen || !hasActualCount ? 0 : Number((Number(sess.actual_cash || sess.closing_cash || 0)) - expectedCash);
@@ -1447,6 +1467,86 @@ export async function pushUnsyncedData(db: Database.Database) {
   } catch (err) {
     console.warn('[Sync] Could not push inventory ledger to remote:', err);
   }
+
+  // 19. Push supplier payments to remote MariaDB
+  try {
+    const unsyncedPayments: any[] = db.prepare(`
+      SELECT * FROM supplier_payments WHERE synced = 0 OR synced IS NULL LIMIT 50
+    `).all();
+    for (const sp of unsyncedPayments) {
+      const suppRow: any = db.prepare('SELECT remote_id FROM suppliers WHERE id = ?').get(sp.supplier_id);
+      const suppRemoteId = suppRow?.remote_id || `SUP-${sp.supplier_id}`;
+      const payRemoteId = sp.remote_id || `SPAY-${terminalId}-${sp.id}`;
+      const createdAtStr = sp.created_at ? String(sp.created_at).replace('T', ' ').slice(0, 19) : getSriLankaNowString();
+      await pool.query(`
+        INSERT INTO novafreshmart_supplier_payments (
+          id, supplier_id, grn_id, method, amount, reference_no, cheque_date, notes, status, created_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
+        ON DUPLICATE KEY UPDATE
+          status = VALUES(status),
+          amount = VALUES(amount),
+          reference_no = VALUES(reference_no),
+          cheque_date = VALUES(cheque_date),
+          notes = VALUES(notes),
+          updated_at = NOW()
+      `, [
+        payRemoteId,
+        suppRemoteId,
+        sp.grn_id ? `GRN-${sp.grn_id}` : null,
+        sp.method || 'CASH',
+        Number(sp.amount || 0),
+        sp.reference_no || null,
+        sp.cheque_date || null,
+        sp.notes || null,
+        sp.status || 'CLEARED',
+        sp.created_by || 'Admin',
+        createdAtStr
+      ]);
+      db.prepare('UPDATE supplier_payments SET synced = 1, remote_id = ? WHERE id = ?').run(payRemoteId, sp.id);
+    }
+  } catch (err) {
+    console.warn('[Sync] Could not push supplier payments to remote:', err);
+  }
+
+  // 20. Push product batches to remote MariaDB
+  try {
+    const unsyncedBatches: any[] = db.prepare(`
+      SELECT * FROM product_batches WHERE synced = 0 OR synced IS NULL LIMIT 100
+    `).all();
+    for (const b of unsyncedBatches) {
+      const batchRemoteId = b.remote_id || `BATCH-${b.product_id}-${b.id}`;
+      const createdAtStr = b.created_at ? String(b.created_at).replace('T', ' ').slice(0, 19) : getSriLankaNowString();
+      await pool.query(`
+        INSERT INTO novafreshmart_product_batches (
+          id, product_id, variant_id, batch_no, mfg_date, expiry_date, stock, cost_price, price, wholesale_price, supplier_id, grn_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
+        ON DUPLICATE KEY UPDATE
+          stock = VALUES(stock),
+          cost_price = VALUES(cost_price),
+          price = VALUES(price),
+          wholesale_price = VALUES(wholesale_price),
+          expiry_date = VALUES(expiry_date),
+          updated_at = NOW()
+      `, [
+        batchRemoteId,
+        String(b.product_id),
+        b.variant_id ? String(b.variant_id) : null,
+        b.batch_no || 'BATCH',
+        b.mfg_date || null,
+        b.expiry_date || null,
+        Number(b.stock || 0),
+        Number(b.cost_price || 0),
+        Number(b.price || 0),
+        Number(b.wholesale_price || 0),
+        b.supplier_id ? `SUP-${b.supplier_id}` : null,
+        b.grn_id ? `GRN-${b.grn_id}` : null,
+        createdAtStr
+      ]);
+      db.prepare('UPDATE product_batches SET synced = 1, remote_id = ? WHERE id = ?').run(batchRemoteId, b.id);
+    }
+  } catch (err) {
+    console.warn('[Sync] Could not push product batches to remote:', err);
+  }
 }
 
 // Pull latest catalog, branches, terminals, and employees from MariaDB
@@ -1531,7 +1631,18 @@ export async function pullLatestData(db: Database.Database) {
               db.prepare('DELETE FROM expenses WHERE id = ? OR remote_id = ?').run(row.record_id, row.record_id);
             } catch (_) {}
           } else if (row.table_name === 'suppliers') {
-            try { db.prepare('DELETE FROM suppliers WHERE id = ?').run(row.record_id); } catch (_) {}
+            try {
+              const supId = isNaN(Number(String(row.record_id).replace(/^SUP-/, ''))) ? row.record_id : Number(String(row.record_id).replace(/^SUP-/, ''));
+              db.prepare('DELETE FROM suppliers WHERE id = ? OR remote_id = ?').run(supId, row.record_id);
+            } catch (_) {}
+          } else if (row.table_name === 'supplier_payments') {
+            try {
+              db.prepare('DELETE FROM supplier_payments WHERE id = ? OR remote_id = ?').run(Number(row.record_id) || -1, row.record_id);
+            } catch (_) {}
+          } else if (row.table_name === 'product_batches') {
+            try {
+              db.prepare('DELETE FROM product_batches WHERE id = ? OR remote_id = ?').run(Number(row.record_id) || -1, row.record_id);
+            } catch (_) {}
           } else if (row.table_name === 'grn') {
             try {
               const grnId = isNaN(Number(row.record_id.replace('GRN-', ''))) ? row.record_id : Number(row.record_id.replace('GRN-', ''));
@@ -2716,11 +2827,13 @@ export async function pullLatestData(db: Database.Database) {
     const [remotePOs]: any = await pool.query('SELECT * FROM novafreshmart_purchase_orders ORDER BY created_at DESC LIMIT 50');
     if (Array.isArray(remotePOs) && remotePOs.length > 0) {
       const upsertPO = db.prepare(`
-        INSERT INTO purchase_orders (id, supplier_id, status, expected_delivery_date, created_by, approved_by, supplier_invoice_no, created_at, synced, remote_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        INSERT INTO purchase_orders (id, supplier_id, status, total_amount, total_cost, expected_delivery_date, created_by, approved_by, supplier_invoice_no, created_at, synced, remote_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
         ON CONFLICT(id) DO UPDATE SET
           supplier_id = excluded.supplier_id,
           status = excluded.status,
+          total_amount = CASE WHEN excluded.total_amount > 0 THEN excluded.total_amount ELSE purchase_orders.total_amount END,
+          total_cost = CASE WHEN excluded.total_cost > 0 THEN excluded.total_cost ELSE purchase_orders.total_cost END,
           expected_delivery_date = excluded.expected_delivery_date,
           approved_by = excluded.approved_by,
           supplier_invoice_no = excluded.supplier_invoice_no,
@@ -2741,12 +2854,15 @@ export async function pullLatestData(db: Database.Database) {
         for (const po of remotePOs) {
           const poId = isNaN(Number(po.id.replace('PO-', ''))) ? Math.abs(hashString(po.id)) : Number(po.id.replace('PO-', ''));
           const supId = po.supplier_id ? (isNaN(Number(po.supplier_id.replace('SUP-', ''))) ? Math.abs(hashString(po.supplier_id)) : Number(po.supplier_id.replace('SUP-', ''))) : null;
-          const createdAtStr = po.created_at ? new Date(po.created_at).toISOString().slice(0, 19).replace('T', ' ') : new Date().toISOString().slice(0, 19).replace('T', ' ');
+          const createdAtStr = po.created_at ? String(po.created_at).replace('T', ' ').slice(0, 19) : getSriLankaNowString();
+          const poTotal = Number(po.total_amount || po.total_cost || 0);
           upsertPO.run(
             poId,
             supId,
             po.status || 'DRAFT',
-            po.expected_delivery_date ? new Date(po.expected_delivery_date).toISOString().slice(0, 19).replace('T', ' ') : null,
+            poTotal,
+            poTotal,
+            po.expected_delivery_date ? String(po.expected_delivery_date).replace('T', ' ').slice(0, 19) : null,
             po.created_by || 'Admin',
             po.approved_by || null,
             po.supplier_invoice_no || null,
@@ -2962,6 +3078,114 @@ export async function pullLatestData(db: Database.Database) {
     console.warn('[Sync] Could not pull remote inventory ledger:', err);
   }
 
+  // 18. Pull Supplier Payments from remote MariaDB
+  try {
+    const [remoteSupPays]: any = await pool.query('SELECT * FROM novafreshmart_supplier_payments ORDER BY created_at DESC LIMIT 250');
+    if (Array.isArray(remoteSupPays) && remoteSupPays.length > 0) {
+      const findSupp = db.prepare('SELECT id FROM suppliers WHERE id = ? OR remote_id = ? LIMIT 1');
+      const findPay = db.prepare('SELECT id, synced FROM supplier_payments WHERE remote_id = ? LIMIT 1');
+      const insPay = db.prepare(`
+        INSERT INTO supplier_payments (supplier_id, grn_id, method, amount, reference_no, cheque_date, notes, status, created_by, created_at, synced, remote_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+      `);
+      const updPay = db.prepare(`
+        UPDATE supplier_payments SET supplier_id = ?, method = ?, amount = ?, reference_no = ?, cheque_date = ?, notes = ?, status = ?, synced = 1
+        WHERE id = ? AND (synced = 1 OR synced IS NULL)
+      `);
+
+      db.transaction(() => {
+        for (const sp of remoteSupPays) {
+          const cleanSup = String(sp.supplier_id || '').replace(/^SUP-/, '');
+          const supNum = isNaN(Number(cleanSup)) ? Math.abs(hashString(String(sp.supplier_id || ''))) : Number(cleanSup);
+          const suppRow: any = findSupp.get(supNum, sp.supplier_id);
+          if (!suppRow) continue;
+
+          const grnNum = sp.grn_id ? (Number(String(sp.grn_id).replace(/^GRN-/, '')) || null) : null;
+          const createdAtStr = sp.created_at ? String(sp.created_at).replace('T', ' ').slice(0, 19) : getSriLankaNowString();
+          const existing: any = findPay.get(sp.id);
+          if (existing) {
+            if (existing.synced !== 0) {
+              updPay.run(suppRow.id, sp.method || 'CASH', Number(sp.amount || 0), sp.reference_no || null, sp.cheque_date || null, sp.notes || null, sp.status || 'CLEARED', existing.id);
+            }
+          } else {
+            try {
+              insPay.run(suppRow.id, grnNum, sp.method || 'CASH', Number(sp.amount || 0), sp.reference_no || null, sp.cheque_date || null, sp.notes || null, sp.status || 'CLEARED', sp.created_by || 'Admin', createdAtStr, sp.id);
+            } catch (_) {}
+          }
+        }
+      })();
+    }
+  } catch (err) {
+    console.warn('[Sync] Could not pull remote supplier payments:', err);
+  }
+
+  // 19. Pull Product Batches from remote MariaDB
+  try {
+    const [remoteBatches]: any = await pool.query('SELECT * FROM novafreshmart_product_batches ORDER BY updated_at DESC LIMIT 1000');
+    if (Array.isArray(remoteBatches) && remoteBatches.length > 0) {
+      const findProd = db.prepare('SELECT id FROM products WHERE id = ? OR remote_id = ? LIMIT 1');
+      const findBatch = db.prepare('SELECT id, synced FROM product_batches WHERE remote_id = ? OR (product_id = ? AND batch_no = ?) LIMIT 1');
+      const insBatch = db.prepare(`
+        INSERT INTO product_batches (product_id, variant_id, batch_no, mfg_date, expiry_date, stock, cost_price, price, wholesale_price, supplier_id, grn_id, created_at, synced, remote_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+      `);
+      const updBatch = db.prepare(`
+        UPDATE product_batches SET stock = ?, cost_price = ?, price = ?, wholesale_price = ?, expiry_date = ?, remote_id = ?, synced = 1
+        WHERE id = ? AND (synced = 1 OR synced IS NULL)
+      `);
+
+      db.transaction(() => {
+        for (const rb of remoteBatches) {
+          const cleanProd = String(rb.product_id || '').replace(/^PROD-/, '');
+          const prodNum = Number(cleanProd) || 0;
+          const prodRow: any = findProd.get(prodNum, rb.product_id);
+          if (!prodRow) continue;
+
+          const varId = rb.variant_id ? (Number(rb.variant_id) || null) : null;
+          const supId = rb.supplier_id ? (Number(String(rb.supplier_id).replace(/^SUP-/, '')) || null) : null;
+          const grnId = rb.grn_id ? (Number(String(rb.grn_id).replace(/^GRN-/, '')) || null) : null;
+          const expStr = rb.expiry_date ? String(rb.expiry_date) : '';
+          const createdAtStr = rb.created_at ? String(rb.created_at).replace('T', ' ').slice(0, 19) : getSriLankaNowString();
+          const existing: any = findBatch.get(rb.id, prodRow.id, rb.batch_no || 'BATCH');
+
+          if (existing) {
+            if (existing.synced !== 0) {
+              updBatch.run(
+                Number(rb.stock || 0),
+                Number(rb.cost_price || 0),
+                Number(rb.price || 0),
+                Number(rb.wholesale_price || 0),
+                expStr,
+                rb.id,
+                existing.id
+              );
+            }
+          } else {
+            try {
+              insBatch.run(
+                prodRow.id,
+                varId,
+                rb.batch_no || 'BATCH',
+                rb.mfg_date || null,
+                expStr,
+                Number(rb.stock || 0),
+                Number(rb.cost_price || 0),
+                Number(rb.price || 0),
+                Number(rb.wholesale_price || 0),
+                supId,
+                grnId,
+                createdAtStr,
+                rb.id
+              );
+            } catch (_) {}
+          }
+        }
+      })();
+    }
+  } catch (err) {
+    console.warn('[Sync] Could not pull remote product batches:', err);
+  }
+
   // Broadcast to all windows that full catalog pull is complete
   try {
     BrowserWindow.getAllWindows().forEach(w => {
@@ -3168,6 +3392,8 @@ export async function runFullSync(db: Database.Database, forcePull: boolean = fa
             COALESCE((SELECT MAX(updated_at) FROM novafreshmart_purchase_orders), '1970-01-01'),
             COALESCE((SELECT MAX(deleted_at) FROM novafreshmart_deleted_records), '1970-01-01'),
             COALESCE((SELECT MAX(created_at) FROM novafreshmart_inventory_ledger), '1970-01-01'),
+            COALESCE((SELECT MAX(updated_at) FROM novafreshmart_product_batches), '1970-01-01'),
+            COALESCE((SELECT MAX(updated_at) FROM novafreshmart_supplier_payments), '1970-01-01'),
             COALESCE((SELECT GREATEST(COALESCE(value_text, '1970-01-01'), COALESCE(updated_at, '1970-01-01')) FROM novafreshmart_settings WHERE key_name = 'catalog_last_updated' LIMIT 1), '1970-01-01')
           ) as latest_cat_ts
         `);
@@ -3241,6 +3467,8 @@ export async function checkAndSyncCatalogLive(db: Database.Database) {
         COALESCE((SELECT MAX(updated_at) FROM novafreshmart_purchase_orders), '1970-01-01'),
         COALESCE((SELECT MAX(deleted_at) FROM novafreshmart_deleted_records), '1970-01-01'),
         COALESCE((SELECT MAX(created_at) FROM novafreshmart_inventory_ledger), '1970-01-01'),
+        COALESCE((SELECT MAX(updated_at) FROM novafreshmart_product_batches), '1970-01-01'),
+        COALESCE((SELECT MAX(updated_at) FROM novafreshmart_supplier_payments), '1970-01-01'),
         COALESCE((SELECT GREATEST(COALESCE(value_text, '1970-01-01'), COALESCE(updated_at, '1970-01-01')) FROM novafreshmart_settings WHERE key_name = 'catalog_last_updated' LIMIT 1), '1970-01-01')
       ) as latest_cat_ts
     `);
@@ -3446,8 +3674,8 @@ export async function getBackofficeOverview(db: Database.Database) {
           branch_id,
           COUNT(*) as total_orders,
           SUM(total) as gross_revenue,
-          SUM(cash_paid) as total_cash,
-          SUM(card_paid) as total_card
+          COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' THEN total WHEN cash_paid != 0 THEN (cash_paid - COALESCE(change_returned, 0)) ELSE 0 END), 0) as total_cash,
+          COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' THEN total ELSE card_paid END), 0) as total_card
         FROM novafreshmart_sales
         WHERE DATE(created_at) = CURDATE()
         GROUP BY branch_id
@@ -3460,8 +3688,8 @@ export async function getBackofficeOverview(db: Database.Database) {
             terminal_id,
             COUNT(*) as total_orders,
             SUM(total) as gross_revenue,
-            SUM(cash_paid) as total_cash,
-            SUM(card_paid) as total_card
+            COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' THEN total WHEN cash_paid != 0 THEN (cash_paid - COALESCE(change_returned, 0)) ELSE 0 END), 0) as total_cash,
+            COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' THEN total ELSE card_paid END), 0) as total_card
           FROM novafreshmart_sales
           WHERE DATE(created_at) = CURDATE()
           GROUP BY branch_id, terminal_id
@@ -3490,7 +3718,7 @@ export async function getBackofficeOverview(db: Database.Database) {
         t.today_card = Number(ts?.total_card || 0);
       }
 
-      // Compute live sales & bill count per open shift from remote MariaDB novafreshmart_sales
+      // Compute live sales, bill count, and cash movements per shift from remote MariaDB
       try {
         const [shiftSales]: any = await pool.query(`
           SELECT 
@@ -3498,33 +3726,71 @@ export async function getBackofficeOverview(db: Database.Database) {
             terminal_id,
             COUNT(*) as bill_count,
             COALESCE(SUM(total), 0) as shift_revenue,
-            COALESCE(SUM(cash_paid), 0) as shift_cash
+            COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' THEN total WHEN cash_paid != 0 THEN (cash_paid - COALESCE(change_returned, 0)) ELSE 0 END), 0) as shift_cash,
+            COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' THEN total ELSE card_paid END), 0) as shift_card,
+            COALESCE(SUM(CASE WHEN UPPER(payment_method) NOT IN ('CASH', 'CARD') THEN total ELSE other_paid END), 0) as shift_other
           FROM novafreshmart_sales
           GROUP BY shift_id, terminal_id
         `);
-        const shiftSalesMap = new Map<string, { count: number; revenue: number; cash: number }>();
+        const shiftSalesMap = new Map<string, { count: number; revenue: number; cash: number; card: number; other: number }>();
         if (Array.isArray(shiftSales)) {
           for (const ss of shiftSales) {
-            const val = { count: Number(ss.bill_count || 0), revenue: Number(ss.shift_revenue || 0), cash: Number(ss.shift_cash || 0) };
-            // Store under shift_id (integer session id), terminal_id, and full shift id string
-            if (ss.shift_id) shiftSalesMap.set(String(ss.shift_id), val);
-            if (ss.terminal_id) shiftSalesMap.set(String(ss.terminal_id), val);
+            const val = {
+              count: Number(ss.bill_count || 0),
+              revenue: Number(ss.shift_revenue || 0),
+              cash: Number(ss.shift_cash || 0),
+              card: Number(ss.shift_card || 0),
+              other: Number(ss.shift_other || 0)
+            };
+            if (ss.shift_id) {
+              shiftSalesMap.set(String(ss.shift_id), val);
+              if (ss.terminal_id) {
+                shiftSalesMap.set(`${ss.terminal_id}::${ss.shift_id}`, val);
+              }
+            }
+          }
+        }
+
+        const [shiftTxs]: any = await pool.query(`
+          SELECT
+            shift_id,
+            terminal_id,
+            COALESCE(SUM(CASE WHEN UPPER(type) = 'CASH_IN' THEN amount ELSE 0 END), 0) as cash_in,
+            COALESCE(SUM(CASE WHEN UPPER(type) IN ('CASH_OUT', 'EXPENSE') THEN amount ELSE 0 END), 0) as cash_out
+          FROM novafreshmart_session_transactions
+          GROUP BY shift_id, terminal_id
+        `);
+        const shiftTxMap = new Map<string, { cash_in: number; cash_out: number }>();
+        if (Array.isArray(shiftTxs)) {
+          for (const stx of shiftTxs) {
+            const val = { cash_in: Number(stx.cash_in || 0), cash_out: Number(stx.cash_out || 0) };
+            if (stx.shift_id) {
+              shiftTxMap.set(String(stx.shift_id), val);
+              if (stx.terminal_id) shiftTxMap.set(`${stx.terminal_id}::${stx.shift_id}`, val);
+            }
           }
         }
 
         for (const s of shifts) {
-          // Try: full id, numeric suffix of id, terminal_id
           const shiftIdStr = String(s.id);
           const numSuffix = shiftIdStr.split('-').pop() || shiftIdStr;
-          const sm = shiftSalesMap.get(shiftIdStr) || shiftSalesMap.get(numSuffix) || shiftSalesMap.get(String(s.terminal_id));
+          const sm = shiftSalesMap.get(shiftIdStr) || shiftSalesMap.get(`${s.terminal_id}::${numSuffix}`);
+          const tx = shiftTxMap.get(shiftIdStr) || shiftTxMap.get(`${s.terminal_id}::${numSuffix}`);
+          if (tx) {
+            s.cash_in = tx.cash_in;
+            s.cash_out = tx.cash_out;
+          }
           if (sm) {
             s.total_sales = sm.revenue;
             s.bill_count = sm.count;
             s.cash_sales = sm.cash;
-            s.expected_cash = Number(s.opening_cash || 0) + sm.cash + Number(s.cash_in || 0) - Number(s.cash_out || 0);
+            s.card_sales = sm.card;
+            s.other_sales = sm.other;
           } else {
             s.bill_count = Number(s.total_sales || 0) > 0 ? 1 : 0;
           }
+          // Single unified Expected Drawer Cash formula everywhere: Opening + Net Cash Sales + Cash In - Cash Out
+          s.expected_cash = Number(s.opening_cash || 0) + Number(s.cash_sales || 0) + Number(s.cash_in || 0) - Number(s.cash_out || 0);
         }
       } catch (_) {}
 
@@ -3537,6 +3803,7 @@ export async function getBackofficeOverview(db: Database.Database) {
       if (localActiveSession) {
         const existingIdx = shifts.findIndex((s: any) => s.terminal_id === config.current_terminal_id && (s.status === 'open' || !s.closed_at));
         if (existingIdx === -1) {
+          const localExp = Number(localActiveSession.opening_cash || 0) + Number(localActiveSession.cash_sales || 0) + Number(localActiveSession.cash_in || 0) - Number(localActiveSession.cash_out || 0);
           shifts.unshift({
             id: `SH-${localActiveSession.branch_id || config.current_branch_id || 'BR-MAIN'}-${config.current_terminal_id}-${localActiveSession.id}`,
             branch_id: localActiveSession.branch_id || config.current_branch_id || 'BR-MAIN',
@@ -3545,7 +3812,12 @@ export async function getBackofficeOverview(db: Database.Database) {
             opened_at: localActiveSession.opened_at,
             closed_at: null,
             opening_cash: localActiveSession.opening_cash,
-            expected_cash: localActiveSession.expected_cash,
+            cash_sales: localActiveSession.cash_sales || 0,
+            card_sales: localActiveSession.card_sales || 0,
+            other_sales: localActiveSession.other_sales || 0,
+            cash_in: localActiveSession.cash_in || 0,
+            cash_out: localActiveSession.cash_out || 0,
+            expected_cash: localExp,
             total_sales: localActiveSession.total_sales,
             bill_count: 0,
             status: 'open'

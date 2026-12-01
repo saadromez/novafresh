@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { Users, Plus, Phone, Mail, MapPin, Receipt, CheckCircle, Clock, X, AlertTriangle, ArrowRight } from 'lucide-react';
+import { Users, Plus, Phone, Mail, MapPin, Receipt, CheckCircle, Clock, X, AlertTriangle, ArrowRight, Trash2 } from 'lucide-react';
+import { formatSriLankaDateTime } from '../utils/dateUtils';
 
 export default function SuppliersView({ suppliers, currentUser, loadSuppliers }: any) {
   const [showAdd, setShowAdd] = useState(false)
@@ -9,11 +10,20 @@ export default function SuppliersView({ suppliers, currentUser, loadSuppliers }:
   const [ledger, setLedger] = useState<any[]>([])
   
   const [showPay, setShowPay] = useState(false)
-  const [payData, setPayData] = useState({ method: 'CASH', amount: '', reference_no: '', cheque_date: '' })
+  const [payData, setPayData] = useState({ method: 'CASH', amount: '', reference_no: '', cheque_date: '', notes: '' })
 
   useEffect(() => {
     if (activeSupplier) loadLedger()
-  }, [activeSupplier])
+  }, [activeSupplier?.id])
+
+  useEffect(() => {
+    if (activeSupplier && Array.isArray(suppliers)) {
+      const updated = suppliers.find((s: any) => Number(s.id) === Number(activeSupplier.id));
+      if (updated && Number(updated.current_balance) !== Number(activeSupplier.current_balance)) {
+        setActiveSupplier(updated);
+      }
+    }
+  }, [suppliers])
 
   const loadLedger = async () => {
     if (!activeSupplier) return;
@@ -68,32 +78,65 @@ export default function SuppliersView({ suppliers, currentUser, loadSuppliers }:
 
   const handlePay = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!payData.amount) return;
-    // @ts-ignore
-    await window.db.invoke('add-supplier-payment', { 
-      supplier_id: activeSupplier.id, 
-      method: payData.method, 
-      amount: Number(payData.amount), 
-      reference_no: payData.reference_no, 
-      cheque_date: payData.method === 'CHEQUE' ? payData.cheque_date : null 
-    })
-    setShowPay(false)
-    setPayData({ method: 'CASH', amount: '', reference_no: '', cheque_date: '' })
-    loadLedger()
+    const numAmt = Number(payData.amount);
+    if (!Number.isFinite(numAmt) || numAmt <= 0) {
+      alert('Please enter a valid payment amount greater than zero.');
+      return;
+    }
+    try {
+      // @ts-ignore
+      await window.db.invoke('add-supplier-payment', { 
+        supplier_id: activeSupplier.id, 
+        method: payData.method, 
+        amount: numAmt, 
+        reference_no: payData.reference_no, 
+        cheque_date: payData.method === 'CHEQUE' ? payData.cheque_date : null,
+        notes: payData.notes || null,
+        created_by: currentUser?.username || 'Admin'
+      })
+      setShowPay(false)
+      setPayData({ method: 'CASH', amount: '', reference_no: '', cheque_date: '', notes: '' })
+      await loadLedger()
+      if (loadSuppliers) loadSuppliers()
+    } catch (err: any) {
+      alert('Failed to record payment: ' + (err?.message || String(err)));
+    }
   }
 
   const updateCheque = async (id: number, status: string) => {
-    // @ts-ignore
-    await window.db.invoke('update-cheque-status', { payment_id: id, status })
-    loadLedger()
+    try {
+      // @ts-ignore
+      await window.db.invoke('update-cheque-status', { payment_id: id, status })
+      await loadLedger()
+      if (loadSuppliers) loadSuppliers()
+    } catch (err: any) {
+      alert('Failed to update cheque status: ' + (err?.message || String(err)));
+    }
+  }
+
+  const handleDeletePayment = async (paymentId: number) => {
+    if (!isAdmin) {
+      alert('Only System Administrators can delete supplier payment records.');
+      return;
+    }
+    if (!confirm('Are you sure you want to delete this payment record? The supplier balance will be recalculated.')) return;
+    try {
+      // @ts-ignore
+      await window.db.invoke('delete-supplier-payment', paymentId)
+      await loadLedger()
+      if (loadSuppliers) loadSuppliers()
+    } catch (err: any) {
+      alert('Failed to delete payment: ' + (err?.message || String(err)));
+    }
   }
 
   // Calculate Running Balance for active supplier
-  let runningBalance = activeSupplier?.opening_balance || 0;
+  let runningBalance = Number(activeSupplier?.opening_balance || 0);
   const ledgerWithBalance = ledger.map(l => {
-    if (l.type === 'PURCHASE_ORDER') runningBalance += l.amount;
-    else if (l.type.startsWith('PAYMENT') && l.status !== 'BOUNCED') runningBalance -= l.amount;
-    return { ...l, balance: runningBalance }
+    const amt = Number(l.amount || 0);
+    if (l.type === 'PURCHASE_ORDER' || l.type === 'DIRECT_GRN') runningBalance += amt;
+    else if (l.type?.startsWith('PAYMENT') && l.status !== 'BOUNCED') runningBalance -= amt;
+    return { ...l, amount: amt, balance: runningBalance }
   }).reverse()
 
   const pendingCheques = ledger.filter(l => l.type === 'PAYMENT_CHEQUE' && l.status === 'PENDING')
@@ -227,10 +270,12 @@ export default function SuppliersView({ suppliers, currentUser, loadSuppliers }:
                   {pendingCheques.map(c => (
                     <div key={c.id} className="bg-white p-4 rounded-xl border border-amber-200 shadow-sm">
                       <div className="flex justify-between items-start mb-2">
-                        <span className="font-bold text-brand-dark">Rs. {c.amount.toLocaleString()}</span>
-                        <span className="text-xs font-bold text-amber-600 bg-amber-100 px-2 py-0.5 rounded">Dated: {new Date(c.ref).toLocaleDateString()}</span>
+                        <span className="font-bold text-brand-dark">Rs. {Number(c.amount || 0).toLocaleString()}</span>
+                        <span className="text-xs font-bold text-amber-600 bg-amber-100 px-2 py-0.5 rounded">
+                          Dated: {c.cheque_date ? String(c.cheque_date).split(/[T ]/)[0] : 'N/A'}
+                        </span>
                       </div>
-                      <p className="text-xs text-gray-500 mb-3">Ref: {c.ref}</p>
+                      <p className="text-xs text-gray-500 mb-3">Ref: {c.ref || '-'}</p>
                       <div className="flex space-x-2">
                         <button onClick={() => updateCheque(c.id, 'CLEARED')} className="flex-1 bg-emerald-500 text-white text-xs font-bold py-2 rounded-lg hover:bg-emerald-600">Mark Cleared</button>
                         <button onClick={() => updateCheque(c.id, 'BOUNCED')} className="flex-1 bg-red-500 text-white text-xs font-bold py-2 rounded-lg hover:bg-red-600">Bounced</button>
@@ -261,29 +306,55 @@ export default function SuppliersView({ suppliers, currentUser, loadSuppliers }:
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-50">
-                  {ledgerWithBalance.map((l: any, i: number) => (
-                    <tr key={i} className="hover:bg-gray-50/50">
-                      <td className="p-4 text-gray-500 text-xs">{new Date(l.date).toLocaleString()}</td>
-                      <td className="p-4">
-                        <span className="font-bold text-brand-dark block">
-                          {l.type === 'PURCHASE_ORDER' ? 'Purchase Order' : l.type.replace('PAYMENT_', 'Payment: ')}
-                        </span>
-                        <span className="text-xs text-gray-400">Ref: {l.ref || '-'} {l.status !== 'CLEARED' && l.status !== 'APPROVED' ? `(${l.status})` : ''}</span>
-                      </td>
-                      <td className="p-4 text-right font-medium text-red-500">
-                        {l.type === 'PURCHASE_ORDER' ? `Rs. ${l.amount.toLocaleString()}` : '-'}
-                      </td>
-                      <td className="p-4 text-right font-medium text-emerald-600">
-                        {l.type.startsWith('PAYMENT') ? `Rs. ${l.amount.toLocaleString()}` : '-'}
-                      </td>
-                      <td className="p-4 text-right font-black text-brand-dark">
-                        Rs. {l.balance.toLocaleString()}
-                      </td>
-                    </tr>
-                  ))}
+                  {ledgerWithBalance.map((l: any, i: number) => {
+                    const isDebit = l.type === 'PURCHASE_ORDER' || l.type === 'DIRECT_GRN';
+                    const isPayment = l.type?.startsWith('PAYMENT');
+                    return (
+                      <tr key={i} className="hover:bg-gray-50/50">
+                        <td className="p-4 text-gray-500 text-xs">{formatSriLankaDateTime(l.date)}</td>
+                        <td className="p-4">
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <span className="font-bold text-brand-dark block">
+                                {l.type === 'PURCHASE_ORDER'
+                                  ? 'Purchase Order'
+                                  : l.type === 'DIRECT_GRN'
+                                  ? 'Direct GRN Restock'
+                                  : l.type.replace('PAYMENT_', 'Payment: ')}
+                              </span>
+                              <span className="text-xs text-gray-400">
+                                Ref: {l.ref || '-'}{' '}
+                                {l.cheque_date ? `• Cheque: ${String(l.cheque_date).split(/[T ]/)[0]} ` : ''}
+                                {l.status !== 'CLEARED' && l.status !== 'APPROVED' ? `(${l.status})` : ''}
+                              </span>
+                              {l.notes && <span className="block text-[11px] text-gray-500 italic mt-0.5">{l.notes}</span>}
+                            </div>
+                            {isPayment && isAdmin && (
+                              <button
+                                onClick={() => handleDeletePayment(l.id)}
+                                title="Delete Payment"
+                                className="p-1.5 rounded-lg text-gray-400 hover:text-red-500 hover:bg-red-50 transition-colors"
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                        <td className="p-4 text-right font-medium text-red-500">
+                          {isDebit ? `Rs. ${Number(l.amount || 0).toLocaleString()}` : '-'}
+                        </td>
+                        <td className="p-4 text-right font-medium text-emerald-600">
+                          {isPayment ? `Rs. ${Number(l.amount || 0).toLocaleString()}` : '-'}
+                        </td>
+                        <td className="p-4 text-right font-black text-brand-dark">
+                          Rs. {Number(l.balance || 0).toLocaleString()}
+                        </td>
+                      </tr>
+                    );
+                  })}
                   <tr className="bg-gray-50/50">
                     <td colSpan={4} className="p-4 text-right font-bold text-gray-500">Opening Balance</td>
-                    <td className="p-4 text-right font-black text-brand-dark">Rs. {activeSupplier.opening_balance?.toLocaleString() || 0}</td>
+                    <td className="p-4 text-right font-black text-brand-dark">Rs. {Number(activeSupplier.opening_balance || 0).toLocaleString()}</td>
                   </tr>
                 </tbody>
               </table>
@@ -311,18 +382,22 @@ export default function SuppliersView({ suppliers, currentUser, loadSuppliers }:
               </div>
               <div className="mb-4">
                 <label className="block text-sm font-bold text-gray-700 mb-2">Amount (Rs.)</label>
-                <input type="number" className="w-full border-2 border-brand-primary/20 rounded-xl px-4 py-3 outline-none focus:border-brand-primary text-xl font-black bg-gray-50" value={payData.amount} onChange={e => setPayData({...payData, amount: e.target.value})} required autoFocus />
+                <input type="number" step="0.01" min="0.01" className="w-full border-2 border-brand-primary/20 rounded-xl px-4 py-3 outline-none focus:border-brand-primary text-xl font-black bg-gray-50" value={payData.amount} onChange={e => setPayData({...payData, amount: e.target.value})} required autoFocus />
               </div>
               <div className="mb-4">
                 <label className="block text-sm font-bold text-gray-700 mb-2">Reference No. (Bank Ref / Cheque No)</label>
                 <input type="text" className="w-full border border-gray-200 rounded-xl px-4 py-3 outline-none focus:border-brand-primary bg-gray-50" value={payData.reference_no} onChange={e => setPayData({...payData, reference_no: e.target.value})} required={payData.method !== 'CASH'} />
               </div>
               {payData.method === 'CHEQUE' && (
-                <div className="mb-6">
+                <div className="mb-4">
                   <label className="block text-sm font-bold text-gray-700 mb-2">Cheque Post-Date</label>
                   <input type="date" className="w-full border border-gray-200 rounded-xl px-4 py-3 outline-none focus:border-brand-primary bg-gray-50" value={payData.cheque_date} onChange={e => setPayData({...payData, cheque_date: e.target.value})} required />
                 </div>
               )}
+              <div className="mb-6">
+                <label className="block text-sm font-bold text-gray-700 mb-2">Notes (Optional)</label>
+                <input type="text" placeholder="e.g. Partial settlement for Invoice #123" className="w-full border border-gray-200 rounded-xl px-4 py-3 outline-none focus:border-brand-primary bg-gray-50" value={payData.notes} onChange={e => setPayData({...payData, notes: e.target.value})} />
+              </div>
               <button type="submit" className="w-full mt-2 bg-brand-primary text-white py-4 rounded-xl font-bold text-lg hover:bg-brand-secondary transition-colors shadow-lg shadow-brand-primary/30">
                 Confirm Payment
               </button>

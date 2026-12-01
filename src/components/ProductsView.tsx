@@ -5,6 +5,7 @@ import {
   ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Loader2, RefreshCw 
 } from 'lucide-react';
 import { PRODUCT_UNITS, formatQuantityWithUnit } from '../utils/units';
+import { getAllowedBranchIds, isBranchAllowed, isProductBranchAllowed } from '../utils/branchAccess';
 
 const EMPTY_PRODUCT = {
   name: '', price: 0, wholesale_price: 0, cost_price: 0, stock: 0,
@@ -33,9 +34,71 @@ export default function ProductsView({ products, loadProducts, currentUser }: an
   const [newCat, setNewCat] = useState({ name: '', parent_id: '' })
   const [newBrand, setNewBrand] = useState('')
   const [activeProduct, setActiveProduct] = useState<any>(null)
+  const [batchForm, setBatchForm] = useState<any>(null)
+  const [isSavingBatch, setIsSavingBatch] = useState(false)
   const [isRefreshing, setIsRefreshing] = useState(false)
 
   const isAdmin = currentUser?.role?.toLowerCase() === 'admin';
+  const isAdminOrManager = isAdmin || currentUser?.role?.toLowerCase() === 'manager';
+
+  useEffect(() => {
+    if (activeProduct && Array.isArray(products)) {
+      const updated = products.find((p: any) => p.id === activeProduct.id);
+      if (updated) setActiveProduct(updated);
+    }
+  }, [products]);
+
+  const handleSaveBatch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeProduct || !batchForm) return;
+    setIsSavingBatch(true);
+    try {
+      if (batchForm.id) {
+        // @ts-ignore
+        await window.db.invoke('update-batch', {
+          id: batchForm.id,
+          batch_no: batchForm.batch_no,
+          stock: Number(batchForm.stock || 0),
+          cost_price: Number(batchForm.cost_price || 0),
+          price: Number(batchForm.price || 0),
+          wholesale_price: Number(batchForm.wholesale_price || 0),
+          expiry_date: batchForm.expiry_date || ''
+        });
+      } else {
+        // @ts-ignore
+        await window.db.invoke('add-batch', {
+          product_id: activeProduct.id,
+          batch_no: batchForm.batch_no,
+          stock: Number(batchForm.stock || 0),
+          cost_price: Number(batchForm.cost_price || 0),
+          price: Number(batchForm.price || 0),
+          wholesale_price: Number(batchForm.wholesale_price || 0),
+          expiry_date: batchForm.expiry_date || ''
+        });
+      }
+      setBatchForm(null);
+      if (loadProducts) await loadProducts();
+    } catch (err: any) {
+      alert('Failed to save batch: ' + (err?.message || String(err)));
+    } finally {
+      setIsSavingBatch(false);
+    }
+  };
+
+  const handleDeleteBatch = async (batchId: number) => {
+    if (!isAdmin) {
+      alert('Only System Administrators can delete stock batches.');
+      return;
+    }
+    if (!confirm('Delete this batch? Total product stock will be adjusted accordingly.')) return;
+    try {
+      // @ts-ignore
+      await window.db.invoke('delete-batch', batchId);
+      if (loadProducts) await loadProducts();
+    } catch (err: any) {
+      alert('Failed to delete batch: ' + (err?.message || String(err)));
+    }
+  };
 
   useEffect(() => {
     loadMeta();
@@ -88,10 +151,21 @@ export default function ProductsView({ products, loadProducts, currentUser }: an
     setBrands(await window.db.invoke('get-brands') || [])
     // @ts-ignore
     setSuppliers(await window.db.getSuppliers() || [])
+    let curBr = 'BR-MAIN';
+    try {
+      // @ts-ignore
+      const st = await (window.db?.getSyncStatus ? window.db.getSyncStatus() : null);
+      if (st?.config?.current_branch_id) curBr = st.config.current_branch_id;
+    } catch (_) {}
+    const allowedB = getAllowedBranchIds(currentUser, curBr);
+    if (allowedB && allowedB.length === 1) {
+      setSelectedBranchFilter(allowedB[0]);
+    }
     // @ts-ignore
     if (window.db?.getBranches) {
       // @ts-ignore
-      setBranches(await window.db.getBranches() || [])
+      const b = await window.db.getBranches() || [];
+      setBranches(allowedB ? b.filter((br: any) => isBranchAllowed(currentUser, br.id, curBr)) : b);
     }
   }
 
@@ -211,11 +285,12 @@ export default function ProductsView({ products, loadProducts, currentUser }: an
         (p.plu || '').includes(q) ||
         (p.item_code || '').toLowerCase().includes(q) ||
         (p.category_name || '').toLowerCase().includes(q);
-      const matchesBranch = 
+      const matchesBranch = isProductBranchAllowed(currentUser, p.branch_id) && (
         selectedBranchFilter === 'ALL' || 
         !p.branch_id || 
         p.branch_id === 'ALL' || 
-        p.branch_id === selectedBranchFilter;
+        p.branch_id === selectedBranchFilter
+      );
       return matchesSearch && matchesBranch;
     });
   }, [products, search, selectedBranchFilter]);
@@ -513,8 +588,8 @@ export default function ProductsView({ products, loadProducts, currentUser }: an
       {/* Product Detail Modal */}
       {activeProduct && createPortal((
         <div className="fixed inset-0 bg-black/60 z-[90] flex items-center justify-center p-4 backdrop-blur-sm">
-          <div className="bg-white rounded-3xl max-w-2xl w-full shadow-2xl flex flex-col overflow-hidden">
-            <div className="p-6 border-b border-gray-200 flex justify-between items-center bg-gray-50">
+          <div className="bg-white rounded-3xl max-w-3xl max-h-[90vh] w-full shadow-2xl flex flex-col overflow-hidden">
+            <div className="p-6 border-b border-gray-200 flex justify-between items-center bg-gray-50 shrink-0">
               <div>
                 <h3 className="font-black text-2xl text-brand-dark">{activeProduct.name}</h3>
                 <p className="text-sm text-gray-500 font-mono mt-1">
@@ -523,65 +598,187 @@ export default function ProductsView({ products, loadProducts, currentUser }: an
                 </p>
               </div>
               <div className="flex items-center space-x-3">
-                {(currentUser?.role === 'Admin' || currentUser?.role === 'Manager') && (
+                {isAdminOrManager && (
                   <button onClick={handleEditProduct} className="text-gray-500 hover:text-brand-primary bg-white px-4 py-2 rounded-xl border border-gray-200 font-bold text-sm shadow-sm">Edit</button>
                 )}
                 {isAdmin && (
                   <button onClick={() => handleDeleteProduct(activeProduct.id)} className="text-gray-500 hover:text-red-500 bg-white px-4 py-2 rounded-xl border border-gray-200 font-bold text-sm shadow-sm">Delete</button>
                 )}
-                <button onClick={() => setActiveProduct(null)} className="text-gray-400 hover:text-red-500 bg-white p-2 rounded-full border border-gray-200"><X size={20}/></button>
+                <button onClick={() => { setActiveProduct(null); setBatchForm(null); }} className="text-gray-400 hover:text-red-500 bg-white p-2 rounded-full border border-gray-200"><X size={20}/></button>
               </div>
             </div>
-            <div className="p-6 grid grid-cols-2 sm:grid-cols-5 gap-4">
-              <div className="bg-gray-50 p-4 rounded-2xl border border-gray-100">
-                <p className="text-xs font-bold text-gray-400 uppercase">Sale Price</p>
-                <p className="text-xl font-black text-brand-primary">Rs. {activeProduct.price}</p>
-              </div>
-              <div className="bg-gray-50 p-4 rounded-2xl border border-gray-100">
-                <p className="text-xs font-bold text-gray-400 uppercase">Unit</p>
-                <p className="text-xl font-black text-slate-800 uppercase">{activeProduct.unit || 'pc'}</p>
-              </div>
-              <div className="bg-gray-50 p-4 rounded-2xl border border-gray-100">
-                <p className="text-xs font-bold text-gray-400 uppercase">Cost</p>
-                <p className="text-xl font-black text-gray-600">Rs. {activeProduct.cost_price}</p>
-              </div>
-              <div className="bg-gray-50 p-4 rounded-2xl border border-gray-100">
-                <p className="text-xs font-bold text-gray-400 uppercase">Stock</p>
-                <p className="text-xl font-black text-emerald-600">{formatQuantityWithUnit(activeProduct.stock, activeProduct.unit || 'pc')}</p>
-              </div>
-              <div className="bg-gray-50 p-4 rounded-2xl border border-gray-100">
-                <p className="text-xs font-bold text-gray-400 uppercase">Category</p>
-                <p className="text-lg font-bold text-brand-dark">{activeProduct.category_name || 'N/A'}</p>
-              </div>
-              {activeProduct.size && (
+            <div className="p-6 overflow-y-auto space-y-5">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
                 <div className="bg-gray-50 p-4 rounded-2xl border border-gray-100">
-                  <p className="text-xs font-bold text-gray-400 uppercase">Size</p>
-                  <p className="text-lg font-bold text-brand-dark">{activeProduct.size}</p>
+                  <p className="text-xs font-bold text-gray-400 uppercase">Sale Price</p>
+                  <p className="text-xl font-black text-brand-primary">Rs. {activeProduct.price}</p>
                 </div>
-              )}
-              {activeProduct.color && (
                 <div className="bg-gray-50 p-4 rounded-2xl border border-gray-100">
-                  <p className="text-xs font-bold text-gray-400 uppercase">Color</p>
-                  <p className="text-lg font-bold text-brand-dark">{activeProduct.color}</p>
+                  <p className="text-xs font-bold text-gray-400 uppercase">Unit</p>
+                  <p className="text-xl font-black text-slate-800 uppercase">{activeProduct.unit || 'pc'}</p>
                 </div>
-              )}
-              {activeProduct.expiry_date && (
-                <div className="bg-amber-50 p-4 rounded-2xl border border-amber-100">
-                  <p className="text-xs font-bold text-amber-500 uppercase">Expiry Date</p>
-                  <p className="text-lg font-bold text-amber-700">{activeProduct.expiry_date}</p>
+                <div className="bg-gray-50 p-4 rounded-2xl border border-gray-100">
+                  <p className="text-xs font-bold text-gray-400 uppercase">Cost</p>
+                  <p className="text-xl font-black text-gray-600">Rs. {activeProduct.cost_price}</p>
                 </div>
-              )}
-              <div className="bg-gray-50 p-4 rounded-2xl border border-gray-100">
-                <p className="text-xs font-bold text-gray-400 uppercase">POS Price Edit</p>
-                <p className={`text-sm font-black mt-1 ${activeProduct.allow_price_override !== 0 && activeProduct.allow_price_override !== false ? 'text-emerald-600' : 'text-rose-600'}`}>
-                  {activeProduct.allow_price_override !== 0 && activeProduct.allow_price_override !== false ? '✓ Allowed' : '🔒 Locked'}
-                </p>
+                <div className="bg-gray-50 p-4 rounded-2xl border border-gray-100">
+                  <p className="text-xs font-bold text-gray-400 uppercase">Total Stock</p>
+                  <p className="text-xl font-black text-emerald-600">{formatQuantityWithUnit(activeProduct.stock, activeProduct.unit || 'pc')}</p>
+                </div>
+                <div className="bg-gray-50 p-4 rounded-2xl border border-gray-100">
+                  <p className="text-xs font-bold text-gray-400 uppercase">Category</p>
+                  <p className="text-lg font-bold text-brand-dark">{activeProduct.category_name || 'N/A'}</p>
+                </div>
+                {activeProduct.size && (
+                  <div className="bg-gray-50 p-4 rounded-2xl border border-gray-100">
+                    <p className="text-xs font-bold text-gray-400 uppercase">Size</p>
+                    <p className="text-lg font-bold text-brand-dark">{activeProduct.size}</p>
+                  </div>
+                )}
+                {activeProduct.color && (
+                  <div className="bg-gray-50 p-4 rounded-2xl border border-gray-100">
+                    <p className="text-xs font-bold text-gray-400 uppercase">Color</p>
+                    <p className="text-lg font-bold text-brand-dark">{activeProduct.color}</p>
+                  </div>
+                )}
+                {activeProduct.expiry_date && (
+                  <div className="bg-amber-50 p-4 rounded-2xl border border-amber-100">
+                    <p className="text-xs font-bold text-amber-500 uppercase">Next Expiry</p>
+                    <p className="text-lg font-bold text-amber-700">{activeProduct.expiry_date}</p>
+                  </div>
+                )}
+                <div className="bg-gray-50 p-4 rounded-2xl border border-gray-100">
+                  <p className="text-xs font-bold text-gray-400 uppercase">POS Price Edit</p>
+                  <p className={`text-sm font-black mt-1 ${activeProduct.allow_price_override !== 0 && activeProduct.allow_price_override !== false ? 'text-emerald-600' : 'text-rose-600'}`}>
+                    {activeProduct.allow_price_override !== 0 && activeProduct.allow_price_override !== false ? '✓ Allowed' : '🔒 Locked'}
+                  </p>
+                </div>
+                {activeProduct.image_data && (
+                  <div className="col-span-2 sm:col-span-5">
+                    <img src={activeProduct.image_data} alt={activeProduct.name} className="h-32 object-contain rounded-xl border border-gray-100" />
+                  </div>
+                )}
               </div>
-              {activeProduct.image_data && (
-                <div className="col-span-2 sm:col-span-5">
-                  <img src={activeProduct.image_data} alt={activeProduct.name} className="h-32 object-contain rounded-xl border border-gray-100" />
+
+              {/* Stock Batches & Multi-Price Rack Stock */}
+              <div className="border border-slate-200 rounded-2xl p-4 bg-slate-50/60">
+                <div className="flex justify-between items-center mb-3">
+                  <div>
+                    <h4 className="font-black text-slate-800 text-sm flex items-center gap-2">
+                      <Layers size={16} className="text-sky-600" />
+                      Stock Batches ({(activeProduct.batches || []).filter((b: any) => Number(b.stock || 0) > 0).length} Active)
+                    </h4>
+                    <p className="text-[11px] text-slate-500">Tracks different cost prices, sale prices & expiry dates for old + new stock on racks.</p>
+                  </div>
+                  {isAdminOrManager && !batchForm && (
+                    <button
+                      type="button"
+                      onClick={() => setBatchForm({
+                        batch_no: '',
+                        stock: 0,
+                        cost_price: activeProduct.cost_price || 0,
+                        price: activeProduct.price || 0,
+                        wholesale_price: activeProduct.wholesale_price || 0,
+                        expiry_date: ''
+                      })}
+                      className="text-xs font-bold bg-sky-600 text-white px-3 py-1.5 rounded-xl hover:bg-sky-700 flex items-center gap-1"
+                    >
+                      <Plus size={14} /> Add Batch
+                    </button>
+                  )}
                 </div>
-              )}
+
+                {batchForm && (
+                  <form onSubmit={handleSaveBatch} className="bg-white border border-sky-200 rounded-xl p-3 mb-3 grid grid-cols-2 sm:grid-cols-6 gap-2 items-end">
+                    <div>
+                      <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Batch No</label>
+                      <input type="text" placeholder="Auto" className="w-full border border-slate-200 rounded-lg px-2 py-1.5 text-xs font-bold" value={batchForm.batch_no} onChange={e => setBatchForm({ ...batchForm, batch_no: e.target.value })} />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Stock Qty</label>
+                      <input type="number" step="any" required className="w-full border border-slate-200 rounded-lg px-2 py-1.5 text-xs font-bold" value={batchForm.stock} onChange={e => setBatchForm({ ...batchForm, stock: e.target.value })} />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Cost Price</label>
+                      <input type="number" step="0.01" required className="w-full border border-slate-200 rounded-lg px-2 py-1.5 text-xs font-bold" value={batchForm.cost_price} onChange={e => setBatchForm({ ...batchForm, cost_price: e.target.value })} />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-emerald-700 uppercase mb-1">Retail Price</label>
+                      <input type="number" step="0.01" required className="w-full border border-emerald-200 rounded-lg px-2 py-1.5 text-xs font-bold text-emerald-700" value={batchForm.price} onChange={e => setBatchForm({ ...batchForm, price: e.target.value })} />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-amber-700 uppercase mb-1">Wholesale</label>
+                      <input type="number" step="0.01" className="w-full border border-amber-200 rounded-lg px-2 py-1.5 text-xs font-bold text-amber-700" value={batchForm.wholesale_price} onChange={e => setBatchForm({ ...batchForm, wholesale_price: e.target.value })} />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-rose-600 uppercase mb-1">Expiry Date</label>
+                      <input type="date" className="w-full border border-slate-200 rounded-lg px-2 py-1.5 text-xs font-bold" value={batchForm.expiry_date} onChange={e => setBatchForm({ ...batchForm, expiry_date: e.target.value })} />
+                    </div>
+                    <div className="col-span-2 sm:col-span-6 flex justify-end gap-2 mt-1">
+                      <button type="button" onClick={() => setBatchForm(null)} className="px-3 py-1 rounded-lg text-xs font-bold text-slate-500 hover:bg-slate-100">Cancel</button>
+                      <button type="submit" disabled={isSavingBatch} className="px-4 py-1 rounded-lg text-xs font-bold bg-emerald-600 text-white hover:bg-emerald-700">
+                        {isSavingBatch ? 'Saving...' : (batchForm.id ? 'Update Batch' : 'Save Batch')}
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {(!activeProduct.batches || activeProduct.batches.length === 0) ? (
+                  <p className="text-xs text-slate-400 italic">No separate batches yet. Receive stock with GRN or click + Add Batch when price/expiry differs.</p>
+                ) : (
+                  <div className="overflow-x-auto bg-white rounded-xl border border-slate-200">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                        <tr>
+                          <th className="p-2.5 font-bold">Batch No</th>
+                          <th className="p-2.5 font-bold text-right">Stock</th>
+                          <th className="p-2.5 font-bold text-right">Cost</th>
+                          <th className="p-2.5 font-bold text-right">Retail</th>
+                          <th className="p-2.5 font-bold text-right">Wholesale</th>
+                          <th className="p-2.5 font-bold">Expiry</th>
+                          {isAdminOrManager && <th className="p-2.5 font-bold text-right">Actions</th>}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {activeProduct.batches.map((b: any) => (
+                          <tr key={b.id} className={Number(b.stock || 0) <= 0 ? 'opacity-45 bg-slate-50' : ''}>
+                            <td className="p-2.5 font-bold text-slate-800">{b.batch_no}</td>
+                            <td className="p-2.5 text-right font-black text-emerald-700">{formatQuantityWithUnit(b.stock, activeProduct.unit || 'pc')}</td>
+                            <td className="p-2.5 text-right text-slate-600">Rs. {Number(b.cost_price || 0).toFixed(2)}</td>
+                            <td className="p-2.5 text-right font-bold text-slate-900">Rs. {Number(b.price || activeProduct.price || 0).toFixed(2)}</td>
+                            <td className="p-2.5 text-right text-amber-700 font-semibold">{Number(b.wholesale_price || 0) > 0 ? `Rs. ${Number(b.wholesale_price).toFixed(2)}` : '-'}</td>
+                            <td className="p-2.5 text-slate-600">{b.expiry_date && String(b.expiry_date).trim() !== '' ? String(b.expiry_date).split(/[T ]/)[0] : 'No Expiry'}</td>
+                            {isAdminOrManager && (
+                              <td className="p-2.5 text-right space-x-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setBatchForm({
+                                    id: b.id,
+                                    batch_no: b.batch_no || '',
+                                    stock: Number(b.stock || 0),
+                                    cost_price: Number(b.cost_price || 0),
+                                    price: Number(b.price || activeProduct.price || 0),
+                                    wholesale_price: Number(b.wholesale_price || 0),
+                                    expiry_date: b.expiry_date ? String(b.expiry_date).split(/[T ]/)[0] : ''
+                                  })}
+                                  className="text-sky-600 hover:underline font-bold"
+                                >
+                                  Edit
+                                </button>
+                                {isAdmin && (
+                                  <button type="button" onClick={() => handleDeleteBatch(b.id)} className="text-rose-500 hover:underline font-bold">
+                                    Delete
+                                  </button>
+                                )}
+                              </td>
+                            )}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         </div>

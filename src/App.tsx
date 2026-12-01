@@ -207,7 +207,7 @@ function App() {
     } else if (currentView === 'promotions') {
       loadProducts()
       loadPromotions()
-    } else if (currentView === 'reports') {
+    } else if (currentView === 'reports' || currentView === 'day_sale' || currentView === 'cash_movements') {
       loadInvoices()
     } else if (currentView === 'customers') {
       loadCustomers()
@@ -1059,7 +1059,7 @@ function App() {
             </div>
           </div>
         )}
-        {showGRNModal && <RestockModal supplier={showGRNModal} products={products} onClose={() => setShowGRNModal(null)} onComplete={() => { setShowGRNModal(null); loadProducts(); }} />}
+        {showGRNModal && <RestockModal supplier={showGRNModal} products={products} currentUser={currentUser} onClose={() => setShowGRNModal(null)} onComplete={() => { setShowGRNModal(null); loadProducts(); }} />}
         {showOpenSessionModal && <OpenSessionModal onOpenSession={handleOpenSession} onClose={() => setShowOpenSessionModal(false)} />}
 
         {/* Change Security PIN Modal */}

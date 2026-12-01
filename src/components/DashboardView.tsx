@@ -8,6 +8,7 @@ import {
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip as RechartsTooltip, Legend, BarChart, Bar, XAxis, YAxis, CartesianGrid } from 'recharts';
 import { startOfDay, endOfDay, startOfWeek, startOfMonth } from 'date-fns';
 import ExpiryPrintModal, { type ExpiryAlertItem } from './ExpiryPrintModal';
+import { isBranchAllowed, isProductBranchAllowed } from '../utils/branchAccess';
 
 const formatQty = (n: number | string | undefined | null) => {
   const num = Number(n || 0);
@@ -208,7 +209,7 @@ export default function DashboardView({ currentUser }: { currentUser: any }) {
 
     try {
       // Fetch analytical data in parallel
-      const [invRes, allProducts, productsAdv, allUsers, branches, terminals, sessions, syncStatus, backofficeOverview] = await Promise.all([
+      const [invRes, rawAllProducts, rawProductsAdv, rawAllUsers, rawBranches, rawTerminals, rawSessions, syncStatus, rawBackofficeOverview] = await Promise.all([
         // @ts-ignore
         window.ipcRenderer.invoke('get-analytics-by-date', { 
           startDate: `${startStr} 00:00:00`, 
@@ -232,6 +233,21 @@ export default function DashboardView({ currentUser }: { currentUser: any }) {
         window.db?.getBackofficeOverview ? window.db.getBackofficeOverview().catch(() => null) : Promise.resolve(null)
       ]);
 
+      const curBranchId = syncStatus?.config?.current_branch_id || 'BR-MAIN';
+      const branches = (rawBranches || []).filter((b: any) => isBranchAllowed(currentUser, b.id, curBranchId));
+      const terminals = (rawTerminals || []).filter((t: any) => isBranchAllowed(currentUser, t.branch_id, curBranchId));
+      const sessions = (rawSessions || []).filter((s: any) => isBranchAllowed(currentUser, s.branch_id, curBranchId));
+      const allUsers = (rawAllUsers || []).filter((u: any) => isProductBranchAllowed(currentUser, u.branch_id, curBranchId));
+      const allProducts = (rawAllProducts || []).filter((p: any) => isProductBranchAllowed(currentUser, p.branch_id, curBranchId));
+      const productsAdv = (rawProductsAdv || []).filter((p: any) => isProductBranchAllowed(currentUser, p.branch_id, curBranchId));
+      const backofficeOverview = rawBackofficeOverview ? {
+        ...rawBackofficeOverview,
+        branches: (rawBackofficeOverview.branches || []).filter((b: any) => isBranchAllowed(currentUser, b.id, curBranchId)),
+        terminals: (rawBackofficeOverview.terminals || []).filter((t: any) => isBranchAllowed(currentUser, t.branch_id, curBranchId)),
+        shifts: (rawBackofficeOverview.shifts || []).filter((s: any) => isBranchAllowed(currentUser, s.branch_id, curBranchId)),
+        todaySales: (rawBackofficeOverview.todaySales || []).filter((ts: any) => isBranchAllowed(currentUser, ts.branch_id, curBranchId)),
+      } : null;
+
       // Calculate 3-month (90 days) Expiry Alerts
       const todayDate = new Date();
       todayDate.setHours(0, 0, 0, 0);
@@ -242,8 +258,9 @@ export default function DashboardView({ currentUser }: { currentUser: any }) {
       const productSource = (productsAdv && productsAdv.length > 0) ? productsAdv : (allProducts || []);
 
       for (const p of productSource) {
-        // 1. Check main product expiry_date
-        if (p.expiry_date) {
+        const activeBatches = (p.batches || []).filter((b: any) => Number(b.stock || b.quantity || 0) > 0);
+        // 1. Check main product expiry_date (skip if already tracked by active batches or out of stock)
+        if (p.expiry_date && activeBatches.length === 0 && Number(p.stock || 0) > 0) {
           const exp = new Date(p.expiry_date);
           if (!isNaN(exp.getTime()) && exp <= cutoff90Days) {
             exp.setHours(0, 0, 0, 0);
@@ -265,7 +282,7 @@ export default function DashboardView({ currentUser }: { currentUser: any }) {
 
         // 2. Check variants expiry_date
         for (const v of (p.variants || [])) {
-          if (v.expiry_date) {
+          if (v.expiry_date && Number(v.stock || 0) > 0) {
             const exp = new Date(v.expiry_date);
             if (!isNaN(exp.getTime()) && exp <= cutoff90Days) {
               exp.setHours(0, 0, 0, 0);
@@ -286,9 +303,9 @@ export default function DashboardView({ currentUser }: { currentUser: any }) {
           }
         }
 
-        // 3. Check batches expiry_date
-        for (const b of (p.batches || [])) {
-          if (b.expiry_date) {
+        // 3. Check active batches expiry_date (skip zero-stock batches)
+        for (const b of activeBatches) {
+          if (b.expiry_date && String(b.expiry_date).trim()) {
             const exp = new Date(b.expiry_date);
             if (!isNaN(exp.getTime()) && exp <= cutoff90Days) {
               exp.setHours(0, 0, 0, 0);
@@ -312,7 +329,7 @@ export default function DashboardView({ currentUser }: { currentUser: any }) {
 
       expiryAlertList.sort((a, b) => a.daysLeft - b.daysLeft);
 
-      const invoices = (invRes && invRes.invoices) || [];
+      const invoices = ((invRes && invRes.invoices) || []).filter((inv: any) => isBranchAllowed(currentUser, inv.branch_id, curBranchId));
       const totalSales = invoices.reduce((a: number, b: any) => a + (Number(b.total) || 0), 0);
       
       let itemsSold = 0;

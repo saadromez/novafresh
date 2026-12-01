@@ -6,6 +6,7 @@ import {
   FileText, Search, Eye, X, ShoppingBag, CreditCard, Check, ArrowRight, ArrowLeftRight, LogOut, Calendar, Printer, Coins
 } from 'lucide-react';
 import { formatSriLankaDateTime, toSriLankaYMD } from '../utils/dateUtils';
+import { getAllowedBranchIds, isBranchAllowed } from '../utils/branchAccess';
 
 const parseSqliteUtc = (dStr: any): Date => {
   if (!dStr) return new Date();
@@ -23,6 +24,18 @@ const parseSqliteUtc = (dStr: any): Date => {
   }
   const d = new Date(s);
   return isNaN(d.getTime()) ? new Date() : d;
+};
+
+const computeExpectedCash = (s: any, cashInOverride?: number, cashOutOverride?: number): number => {
+  if (!s) return 0;
+  const openCash = Number(s.opening_cash || 0);
+  const cashSales = Number(s.cash_sales || 0);
+  const cashIn = cashInOverride !== undefined ? cashInOverride : Number(s.cash_in || 0);
+  const cashOut = cashOutOverride !== undefined ? cashOutOverride : Number(s.cash_out || 0);
+  if (s.cash_sales !== undefined || cashInOverride !== undefined || s.cash_in !== undefined) {
+    return Math.max(0, openCash + cashSales + cashIn - cashOut);
+  }
+  return Number(s.expected_cash || openCash || 0);
 };
 
 export default function BranchTerminalBackoffice({ currentUser }: any) {
@@ -198,18 +211,24 @@ export default function BranchTerminalBackoffice({ currentUser }: any) {
     }
   }, [activeTab, shiftSubTab, selectedTerminalFilterForInvoices, selectedBranchFilter]);
 
+  const allowedBranches = getAllowedBranchIds(currentUser, config?.current_branch_id);
+
   const loadHandovers = async () => {
     setLoadingHandovers(true);
     try {
       // @ts-ignore
       if (window.db?.getShiftHandovers) {
+        const effBranch = (allowedBranches && allowedBranches.length === 1) ? allowedBranches[0] : selectedBranchFilter;
         // @ts-ignore
         const list = await window.db.getShiftHandovers({
-          branchId: selectedBranchFilter,
+          branchId: effBranch,
           terminalId: selectedTerminalFilterForInvoices !== 'ALL' ? selectedTerminalFilterForInvoices : undefined,
           limit: 100
         });
-        setHandoversList(list || []);
+        const filtered = allowedBranches
+          ? (list || []).filter((h: any) => isBranchAllowed(currentUser, h.branch_id, config?.current_branch_id))
+          : (list || []);
+        setHandoversList(filtered);
       }
     } catch (err) {
       console.error('Failed to load handovers:', err);
@@ -225,14 +244,38 @@ export default function BranchTerminalBackoffice({ currentUser }: any) {
       // @ts-ignore
       const st = await window.db.getSyncStatus();
       setSyncStatus(st);
+      const curBranchId = st?.config?.current_branch_id || config?.current_branch_id || 'BR-MAIN';
       if (st?.config) {
         setConfig(st.config);
+      }
+
+      const curAllowed = getAllowedBranchIds(currentUser, curBranchId);
+      if (curAllowed && curAllowed.length === 1 && selectedBranchFilter === 'ALL') {
+        setSelectedBranchFilter(curAllowed[0]);
       }
 
       // @ts-ignore
       const ov = await window.db.getBackofficeOverview();
       if (ov) {
-        setOverview(ov);
+        if (curAllowed) {
+          const allowedTerminals = (ov.terminals || []).filter((t: any) => isBranchAllowed(currentUser, t.branch_id, curBranchId));
+          const allowedTermIds = new Set(allowedTerminals.map((t: any) => String(t.id || '').toLowerCase()));
+          setOverview({
+            ...ov,
+            branches: (ov.branches || []).filter((b: any) => isBranchAllowed(currentUser, b.id, curBranchId)),
+            terminals: allowedTerminals,
+            shifts: (ov.shifts || []).filter((s: any) => isBranchAllowed(currentUser, s.branch_id, curBranchId)),
+            todaySales: (ov.todaySales || []).filter((ts: any) => isBranchAllowed(currentUser, ts.branch_id, curBranchId)),
+            recentInvoices: (ov.recentInvoices || []).filter((inv: any) => isBranchAllowed(currentUser, inv.branch_id, curBranchId)),
+            recentLogs: (ov.recentLogs || []).filter((log: any) =>
+              log.branch_id
+                ? isBranchAllowed(currentUser, log.branch_id, curBranchId)
+                : allowedTermIds.has(String(log.terminal_id || '').toLowerCase())
+            )
+          });
+        } else {
+          setOverview(ov);
+        }
       }
     } catch (e) {
       console.error('Failed to load backoffice overview:', e);
@@ -244,13 +287,17 @@ export default function BranchTerminalBackoffice({ currentUser }: any) {
     try {
       // @ts-ignore
       if (window.db?.getTerminalInvoices) {
+        const effBranch = (allowedBranches && allowedBranches.length === 1) ? allowedBranches[0] : selectedBranchFilter;
         // @ts-ignore
         const invs = await window.db.getTerminalInvoices({
           terminalId: selectedTerminalFilterForInvoices,
-          branchId: selectedBranchFilter,
+          branchId: effBranch,
           limit: 150
         });
-        setTerminalInvoicesList(invs || []);
+        const filtered = allowedBranches
+          ? (invs || []).filter((inv: any) => isBranchAllowed(currentUser, inv.branch_id, config?.current_branch_id))
+          : (invs || []);
+        setTerminalInvoicesList(filtered);
       }
     } catch (e) {
       console.error('Failed to load terminal invoices:', e);
@@ -574,13 +621,16 @@ export default function BranchTerminalBackoffice({ currentUser }: any) {
 
         {/* Branch Filter dropdown */}
         <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-          <span className="text-xs font-bold text-gray-600">Filter Branch:</span>
+          <span className="text-xs font-bold text-gray-600">{allowedBranches?.length === 1 ? 'Assigned Branch:' : 'Filter Branch:'}</span>
           <select
             value={selectedBranchFilter}
+            disabled={allowedBranches?.length === 1}
             onChange={e => setSelectedBranchFilter(e.target.value)}
-            className="bg-white border border-gray-200 text-slate-800 text-xs font-bold rounded-xl px-3 py-1.5 outline-none focus:border-emerald-500 shadow-xs cursor-pointer"
+            className="bg-white border border-gray-200 text-slate-800 text-xs font-bold rounded-xl px-3 py-1.5 outline-none focus:border-emerald-500 shadow-xs cursor-pointer disabled:opacity-80 disabled:cursor-default"
           >
-            <option value="ALL">All Branches</option>
+            {(!allowedBranches || allowedBranches.length > 1) && (
+              <option value="ALL">{allowedBranches ? 'All Assigned Branches' : 'All Branches'}</option>
+            )}
             {overview.branches?.map((b: any) => (
               <option key={b.id} value={b.id}>{b.name} ({b.code || b.id})</option>
             ))}
@@ -723,7 +773,7 @@ export default function BranchTerminalBackoffice({ currentUser }: any) {
                             <div className="flex justify-between text-gray-500 font-medium">
                               <span className="text-gray-500">Expected Drawer:</span>
                               <span className="font-bold text-blue-700 font-mono text-xs">
-                                Rs. {(Number(activeShift.opening_cash || 0) + Number(activeShift.total_sales || 0)).toLocaleString()}
+                                Rs. {computeExpectedCash(activeShift).toLocaleString()}
                               </span>
                             </div>
                           </>
@@ -1070,12 +1120,9 @@ export default function BranchTerminalBackoffice({ currentUser }: any) {
                         filteredShifts.map((s: any) => {
                           const isClosed = s.status === 'closed' || s.status === 'CLOSED' || s.closed_at;
                           const openCash = Number(s.opening_cash || 0);
-                          const cashSales = Number(s.cash_sales != null ? s.cash_sales : (s.total_sales || 0));
                           const cashIn = Number(s.cash_in || 0);
                           const cashOut = Number(s.cash_out || 0);
-                          const expectedCash = Number(s.expected_cash || 0) > 0 
-                            ? Number(s.expected_cash) 
-                            : Math.max(0, openCash + cashSales + cashIn - cashOut);
+                          const expectedCash = computeExpectedCash(s);
                           const actualCash = Number(s.actual_cash != null ? s.actual_cash : (s.closing_cash || 0));
                           const disc = isClosed ? (actualCash - expectedCash) : 0;
                           return (
@@ -1251,16 +1298,18 @@ export default function BranchTerminalBackoffice({ currentUser }: any) {
                 <h2 className="text-lg font-black text-slate-900">Store Branches</h2>
                 <p className="text-xs text-gray-500">Create and manage your retail stores &amp; distribution locations</p>
               </div>
-              <button
-                onClick={() => {
-                  setNewBranch({ name: '', code: `BR${(overview.branches?.length || 0) + 1}`, address: '', phone: '' });
-                  setShowAddBranch(true);
-                }}
-                className="flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-xs transition-all cursor-pointer"
-              >
-                <Plus size={15} />
-                <span>Create New Branch</span>
-              </button>
+              {!allowedBranches && (
+                <button
+                  onClick={() => {
+                    setNewBranch({ name: '', code: `BR${(overview.branches?.length || 0) + 1}`, address: '', phone: '' });
+                    setShowAddBranch(true);
+                  }}
+                  className="flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-xs transition-all cursor-pointer"
+                >
+                  <Plus size={15} />
+                  <span>Create New Branch</span>
+                </button>
+              )}
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1432,7 +1481,7 @@ export default function BranchTerminalBackoffice({ currentUser }: any) {
                   <div className="text-right border-l border-gray-200 pl-3">
                     <p className="text-[10px] text-gray-400 font-sans uppercase">Expected Till</p>
                     <p className="font-black text-emerald-700 text-sm">
-                      Rs. {Number(terminalDetails.activeSession.expected_cash || ((Number(terminalDetails.activeSession.opening_cash || 0) + Number(terminalDetails.activeSession.live_sales || terminalDetails.activeSession.total_sales || 0)))).toLocaleString()}
+                      Rs. {computeExpectedCash(terminalDetails.activeSession).toLocaleString()}
                     </p>
                   </div>
                   <div className="text-right border-l border-gray-200 pl-3">
@@ -1609,7 +1658,7 @@ export default function BranchTerminalBackoffice({ currentUser }: any) {
                         <div className="bg-gray-50 p-3.5 rounded-xl border border-gray-200/80 shadow-2xs">
                           <p className="text-[10px] font-bold text-gray-400 uppercase">Expected Drawer Cash</p>
                           <p className="text-base font-black text-emerald-700 font-mono mt-0.5">
-                            Rs. {Number(terminalDetails.activeSession.expected_cash || ((Number(terminalDetails.activeSession.opening_cash || 0) + Number(terminalDetails.activeSession.live_sales || terminalDetails.activeSession.total_sales || 0)))).toLocaleString()}
+                            Rs. {computeExpectedCash(terminalDetails.activeSession).toLocaleString()}
                           </p>
                         </div>
                         <div className="bg-gray-50 p-3.5 rounded-xl border border-gray-200/80 shadow-2xs">
@@ -1657,7 +1706,7 @@ export default function BranchTerminalBackoffice({ currentUser }: any) {
                       ) : (
                         terminalDetails.latestSessions.map((sess: any) => {
                           const isClosed = sess.status === 'CLOSED' || sess.closed_at;
-                          const expected = Number(sess.expected_cash || 0) || (Number(sess.opening_cash || 0) + Number(sess.cash_sales || 0) + Number(sess.cash_in || 0) - Number(sess.cash_out || 0) - Number(sess.total_refunds || 0));
+                          const expected = computeExpectedCash(sess);
                           const actual = Number(sess.actual_cash || sess.closing_cash || 0);
                           const isUncounted = Boolean(sess.is_uncounted || (isClosed && actual === 0 && !sess.is_audited && !(sess.notes && sess.notes.includes('Audit'))));
                           const disc = isClosed && !isUncounted ? (actual - expected) : 0;
@@ -1800,10 +1849,7 @@ export default function BranchTerminalBackoffice({ currentUser }: any) {
         const cashIn = txs.length > 0 ? txCashIn : Number(sess.cash_in || 0);
         const cashOut = txs.length > 0 ? txCashOut : Number(sess.cash_out || 0);
         const totalRefunds = Number(sess.total_refunds || 0);
-
-        // Core Formula: Opening + Cash Sale + Cash In - Cash Out - Refunds = Expected Cash
-        const calculatedExpected = openCash + cashSales + cashIn - cashOut - totalRefunds;
-        const expected = Number(sess.expected_cash || 0) > 0 ? Number(sess.expected_cash) : calculatedExpected;
+        const expected = computeExpectedCash(sess, cashIn, cashOut);
 
         const actual = Number(sess.actual_cash != null ? sess.actual_cash : (sess.closing_cash || 0));
         const isAudited = Boolean(sess.is_audited || (sess.notes && sess.notes.includes('Audit')));
@@ -2525,11 +2571,8 @@ export default function BranchTerminalBackoffice({ currentUser }: any) {
                 const isShiftClosed = (s.status || '').toLowerCase() === 'closed';
                 const isShiftAudited = Boolean(s.is_audited || (s.notes && s.notes.includes('Audit')));
                 const isShiftUncounted = isShiftClosed && actualCash === 0 && !isShiftAudited;
-                const totalRefunds = Number(s.total_refunds || 0);
 
-                const expectedCash = Number(s.expected_cash || 0) > 0 
-                  ? Number(s.expected_cash) 
-                  : Math.max(0, openCash + cashSales + cashIn - cashOut - totalRefunds);
+                const expectedCash = computeExpectedCash(s, cashIn, cashOut);
                 const diff = isShiftClosed && !isShiftUncounted ? (actualCash - expectedCash) : 0;
 
                 return (
@@ -2854,7 +2897,7 @@ export default function BranchTerminalBackoffice({ currentUser }: any) {
                       cashIn = txs.reduce((acc: number, t: any) => (t.type || '').toUpperCase() === 'CASH_IN' ? acc + Number(t.amount || 0) : acc, 0);
                       cashOut = txs.reduce((acc: number, t: any) => (t.type || '').toUpperCase() !== 'CASH_IN' ? acc + Number(t.amount || 0) : acc, 0);
                     }
-                    const expectedCash = Number(s.expected_cash || 0) || (openCash + cashSales + cashIn - cashOut);
+                    const expectedCash = computeExpectedCash(s, cashIn, cashOut);
                     const actualCash = Number(s.actual_cash ?? s.closing_cash ?? 0);
                     const isClosed = (s.status || '').toLowerCase() === 'closed';
                     const diff = isClosed ? (actualCash - expectedCash) : 0;

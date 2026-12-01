@@ -6,6 +6,7 @@ import {
   Search, RefreshCw, CreditCard, ArrowRightLeft, DollarSign, Coins
 } from 'lucide-react';
 import { formatSriLankaDateTime, formatReceiptDate } from '../utils/dateUtils';
+import { getAllowedBranchIds, isBranchAllowed } from '../utils/branchAccess';
 
 const parseSqliteUtc = (dStr: any): Date => {
   if (!dStr) return new Date();
@@ -28,6 +29,7 @@ const parseSqliteUtc = (dStr: any): Date => {
 export default function DaySaleView({ session, invoices = [], loadSession, loadInvoices, currentUser, initialTab = 'current' }: any) {
   const role = (currentUser?.role || '').toLowerCase();
   const isAdmin = role === 'admin' || role === 'manager' || role === 'supervisor';
+  const [currentBranchId, setCurrentBranchId] = useState<string>('BR-MAIN');
   const [activeSession, setActiveSession] = useState<any>(session);
   const [openingCash, setOpeningCash] = useState('');
   const [closingCash, setClosingCash] = useState('');
@@ -51,7 +53,21 @@ export default function DaySaleView({ session, invoices = [], loadSession, loadI
     try {
       // @ts-ignore
       const res = await window.db.invoke('get-session-transactions', 'ALL');
-      setAllMovements(res || []);
+      let list = res || [];
+      const allowed = getAllowedBranchIds(currentUser, currentBranchId);
+      if (allowed) {
+        let terms = terminalsList;
+        if ((!terms || terms.length === 0) && (window as any).db?.getTerminals) {
+          terms = await (window as any).db.getTerminals().catch(() => []);
+        }
+        const termBranchMap = new Map<string, string>();
+        (terms || []).forEach((t: any) => termBranchMap.set(String(t.id || '').toLowerCase(), t.branch_id || currentBranchId));
+        list = list.filter((tx: any) => {
+          const br = tx.branch_id || termBranchMap.get(String(tx.terminal_id || '').toLowerCase()) || currentBranchId;
+          return isBranchAllowed(currentUser, br, currentBranchId);
+        });
+      }
+      setAllMovements(list);
     } catch (err) {
       console.warn('Failed to load all movements:', err);
     } finally {
@@ -98,6 +114,7 @@ export default function DaySaleView({ session, invoices = [], loadSession, loadI
   const [loadingDetails, setLoadingDetails] = useState<boolean>(false);
   const [reprintingId, setReprintingId] = useState<number | null>(null);
   const [activeModalTab, setActiveModalTab] = useState<'summary' | 'invoices' | 'movements' | 'items'>('summary');
+  const [liveSessionInvoices, setLiveSessionInvoices] = useState<any[] | null>(null);
 
   // Synchronize activeSession with prop session
   useEffect(() => {
@@ -109,13 +126,30 @@ export default function DaySaleView({ session, invoices = [], loadSession, loadI
       // @ts-ignore
       const st = await window.db.getSyncStatus().catch(() => null);
       const tid = st?.config?.current_terminal_id;
+      const curBr = st?.config?.current_branch_id || 'BR-MAIN';
+      setCurrentBranchId(curBr);
       // @ts-ignore
       const s = await window.db.getActiveSession(tid);
       setActiveSession(s || null);
+      if (s?.id) {
+        try {
+          // @ts-ignore
+          const details = await window.db.invoke('get-session-details', {
+            id: s.id,
+            remote_id: s.remote_id,
+            terminal_id: s.terminal_id || tid
+          });
+          if (details?.invoices) setLiveSessionInvoices(details.invoices);
+          if (details?.transactions) setTransactions(details.transactions);
+        } catch (_) {}
+      } else {
+        setLiveSessionInvoices(null);
+      }
       if (loadSession) await loadSession();
       if (loadInvoices) await loadInvoices();
     } catch (_) {
       setActiveSession(null);
+      setLiveSessionInvoices(null);
     }
   };
 
@@ -126,11 +160,17 @@ export default function DaySaleView({ session, invoices = [], loadSession, loadI
   }, []);
 
   useEffect(() => {
-    // @ts-ignore
-    if (window.db?.getTerminals) {
+    Promise.all([
       // @ts-ignore
-      window.db.getTerminals().then((t: any) => setTerminalsList(t || [])).catch(() => {});
-    }
+      window.db?.getSyncStatus ? window.db.getSyncStatus().catch(() => null) : Promise.resolve(null),
+      // @ts-ignore
+      window.db?.getTerminals ? window.db.getTerminals().catch(() => []) : Promise.resolve([])
+    ]).then(([st, t]: any) => {
+      const curBr = st?.config?.current_branch_id || currentBranchId;
+      if (st?.config?.current_branch_id) setCurrentBranchId(curBr);
+      const filteredT = (t || []).filter((tm: any) => isBranchAllowed(currentUser, tm.branch_id, curBr));
+      setTerminalsList(filteredT);
+    }).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -193,7 +233,10 @@ export default function DaySaleView({ session, invoices = [], loadSession, loadI
         limit: 300
       });
 
-      const closed = (all || []).filter((s: any) => (s.status || '').toUpperCase() === 'CLOSED' || !!s.closed_at);
+      const closed = (all || []).filter((s: any) => {
+        const isClosed = (s.status || '').toUpperCase() === 'CLOSED' || !!s.closed_at;
+        return isClosed && isBranchAllowed(currentUser, s.branch_id, currentBranchId);
+      });
       setOldSessions(closed);
     } catch (err) {
       console.error('Failed to load old sessions:', err);
@@ -304,22 +347,22 @@ export default function DaySaleView({ session, invoices = [], loadSession, loadI
       if (isSplit) {
         splitCount++;
         splitSalesTotal += tot;
-        if (cashPaid > 0) cashSales += Math.max(0, cashPaid - changeRet);
-        if (cardPaid > 0) cardSales += cardPaid;
-        if (otherPaid > 0) bankSales += otherPaid;
+        if (cashPaid !== 0) cashSales += (cashPaid - changeRet);
+        if (cardPaid !== 0) cardSales += cardPaid;
+        if (otherPaid !== 0) bankSales += otherPaid;
       } else if (pm === 'CASH') {
         cashSales += tot;
       } else if (pm === 'CARD') {
-        cardSales += (cardPaid > 0 ? cardPaid : tot);
+        cardSales += (cardPaid !== 0 ? cardPaid : tot);
       } else if (pm === 'BANK' || pm === 'TRANSFER' || pm === 'QR') {
-        bankSales += (otherPaid > 0 ? otherPaid : tot);
+        bankSales += (otherPaid !== 0 ? otherPaid : tot);
       } else if (pm === 'CREDIT') {
         creditSales += tot;
       } else {
         // Fallback for custom or partial methods
-        if (cashPaid > 0) cashSales += Math.max(0, cashPaid - changeRet);
-        if (cardPaid > 0) cardSales += cardPaid;
-        if (otherPaid > 0) bankSales += otherPaid;
+        if (cashPaid !== 0) cashSales += (cashPaid - changeRet);
+        if (cardPaid !== 0) cardSales += cardPaid;
+        if (otherPaid !== 0) bankSales += otherPaid;
         if (cashPaid === 0 && cardPaid === 0 && otherPaid === 0) {
           bankSales += tot;
         }
@@ -330,7 +373,7 @@ export default function DaySaleView({ session, invoices = [], loadSession, loadI
 
     // Fallback to session row's saved financial records if invoices are not loaded or unlinked
     if (invList.length === 0 && s) {
-      if (Number(s.total_sales || 0) > 0 || Number(s.cash_sales || 0) > 0 || Number(s.card_sales || 0) > 0) {
+      if (Number(s.total_sales || 0) !== 0 || Number(s.cash_sales || 0) !== 0 || Number(s.card_sales || 0) !== 0) {
         netSales = Number(s.total_sales || 0);
         totalRefunds = Number(s.total_refunds || 0);
         grossSales = netSales + totalRefunds;
@@ -350,10 +393,7 @@ export default function DaySaleView({ session, invoices = [], loadSession, loadI
       : Number(s?.cash_out || 0);
 
     const isClosed = (s?.status || '').toUpperCase() === 'CLOSED' || s?.closed_at != null;
-    const computedExpected = openCash + cashSales + cashIn - cashOut;
-    const expectedTill = (isClosed && Number(s?.expected_cash || 0) > 0)
-      ? Number(s.expected_cash)
-      : computedExpected;
+    const expectedTill = Math.max(0, openCash + cashSales + cashIn - cashOut);
     const diff = isClosed
       ? (actualCash - expectedTill)
       : (actualCash > 0 ? actualCash - expectedTill : 0);
@@ -399,13 +439,17 @@ export default function DaySaleView({ session, invoices = [], loadSession, loadI
     };
   };
 
-  // Current session stats
-  const todaySales = activeSession ? invoices.filter((i: any) => {
-    const sId = String(activeSession.id || '').trim();
-    const numMatch = sId.match(/(\d+)$/);
-    const numId = numMatch ? Number(numMatch[1]) : Number(sId);
-    return i.session_id === activeSession.id || i.session_id === numId || String(i.session_id) === sId;
-  }) : [];
+  // Current session stats (prefer liveSessionInvoices from get-session-details for exact accuracy)
+  const todaySales = activeSession ? (
+    liveSessionInvoices !== null
+      ? liveSessionInvoices
+      : invoices.filter((i: any) => {
+          const sId = String(activeSession.id || '').trim();
+          const numMatch = sId.match(/(\d+)$/);
+          const numId = numMatch ? Number(numMatch[1]) : Number(sId);
+          return i.session_id === activeSession.id || i.session_id === numId || String(i.session_id) === sId;
+        })
+  ) : [];
   const currentStats = calculateSessionStats(activeSession, todaySales, transactions);
 
   // Print Day End / Z-Report via Agent (with HTML fallback)
@@ -884,9 +928,10 @@ export default function DaySaleView({ session, invoices = [], loadSession, loadI
                     );
                   })
                   .map((s: any) => {
-                  const expected = Number(s.expected_cash || 0) > 0 
-                    ? Number(s.expected_cash) 
-                    : (Number(s.opening_cash || 0) + Number(s.cash_sales || 0) + Number(s.cash_in || 0) - Number(s.cash_out || 0));
+                  const hasLiveCashFields = s.cash_sales !== undefined || s.cash_in !== undefined;
+                  const expected = hasLiveCashFields
+                    ? Math.max(0, Number(s.opening_cash || 0) + Number(s.cash_sales || 0) + Number(s.cash_in || 0) - Number(s.cash_out || 0))
+                    : Number(s.expected_cash || 0);
                   const actualVal = s.actual_cash != null ? Number(s.actual_cash) : (s.closing_cash != null ? Number(s.closing_cash) : null);
                   const hasActual = actualVal != null;
                   const actual = actualVal ?? 0;

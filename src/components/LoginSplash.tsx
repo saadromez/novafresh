@@ -5,6 +5,7 @@ import {
 } from 'lucide-react';
 import lunaLogo from '../assets/lunapos-logo.png';
 import novaLogo from '../assets/nova-freshmart-logo.png';
+import { isBranchAllowed } from '../utils/branchAccess';
 
 export default function LoginSplash({ onLoginSuccess, deviceMode = 'pos' }: { onLoginSuccess: (user: any) => void; deviceMode?: string }) {
   const [splashStage, setSplashStage] = useState<'luna' | 'nova' | 'login'>('login');
@@ -205,9 +206,9 @@ export default function LoginSplash({ onLoginSuccess, deviceMode = 'pos' }: { on
       const user = await window.db.login({ username, password });
       
       if (user) {
-        // Check branch restriction if user is bound to a specific branch (Admins bypass)
-        if (user.role !== 'Admin' && user.branch_id && user.branch_id !== 'ALL' && terminalConfig.current_branch_id) {
-          if (user.branch_id !== terminalConfig.current_branch_id) {
+        // Check branch restriction if user is bound to specific branch(es) (Admins bypass)
+        if ((user.role || '').toLowerCase() !== 'admin' && terminalConfig.current_branch_id) {
+          if (!isBranchAllowed(user, terminalConfig.current_branch_id, terminalConfig.current_branch_id)) {
             setError(`Branch Access Denied: User "${user.username}" is assigned to branch "${user.branch_id}". Cannot sign in on ${terminalConfig.current_branch_name || terminalConfig.current_branch_id}.`);
             setIsLoading(false);
             return;

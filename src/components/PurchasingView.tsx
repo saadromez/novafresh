@@ -203,7 +203,9 @@ export default function PurchasingView({ suppliers, products, loadProducts, load
       freeQty: 0, 
       actualUnitCost: i.unit_cost, 
       newSalePrice: i.price || 0,
-      newWholesalePrice: (i.wholesale_price && Number(i.wholesale_price) !== Number(i.price)) ? i.wholesale_price : 0
+      newWholesalePrice: (i.wholesale_price && Number(i.wholesale_price) !== Number(i.price)) ? i.wholesale_price : 0,
+      batchNo: '',
+      expiryDate: ''
     })))
     setInvoiceNo(po.supplier_invoice_no || '')
     setShowGRNModal(po)
@@ -229,6 +231,8 @@ export default function PurchasingView({ suppliers, products, loadProducts, load
         effectiveCost,
         newSalePrice: Number(i.newSalePrice) || 0,
         newWholesalePrice: Number(i.newWholesalePrice) || 0,
+        batchNo: (i.batchNo || '').trim() || undefined,
+        expiryDate: (i.expiryDate || '').trim() || undefined,
         totalQty
       };
     });
@@ -1217,6 +1221,8 @@ export default function PurchasingView({ suppliers, products, loadProducts, load
                     <th className="p-3 font-black text-indigo-700">Effective Cost</th>
                     <th className="p-3 font-black text-emerald-700">Retail Price</th>
                     <th className="p-3 font-black text-amber-700">Wholesale Price</th>
+                    <th className="p-3 font-black text-sky-700">Batch No (Opt)</th>
+                    <th className="p-3 font-black text-rose-700">Expiry Date</th>
                     <th className="p-3 font-black text-slate-600 text-right">Line Total</th>
                   </tr>
                 </thead>
@@ -1321,6 +1327,31 @@ export default function PurchasingView({ suppliers, products, loadProducts, load
                             onChange={e => {
                               const newItems = [...grnItems]; 
                               newItems[idx].newWholesalePrice = Number(e.target.value); 
+                              setGrnItems(newItems);
+                            }}
+                          />
+                        </td>
+                        <td className="p-3">
+                          <input 
+                            type="text"
+                            placeholder="Auto"
+                            className="w-24 border border-sky-200 p-1.5 rounded-lg outline-none text-slate-800 font-semibold bg-sky-50/40 text-xs" 
+                            value={item.batchNo || ''} 
+                            onChange={e => {
+                              const newItems = [...grnItems]; 
+                              newItems[idx].batchNo = e.target.value; 
+                              setGrnItems(newItems);
+                            }}
+                          />
+                        </td>
+                        <td className="p-3">
+                          <input 
+                            type="date"
+                            className="w-32 border border-rose-200 p-1.5 rounded-lg outline-none text-slate-800 font-semibold bg-rose-50/30 text-xs" 
+                            value={item.expiryDate || ''} 
+                            onChange={e => {
+                              const newItems = [...grnItems]; 
+                              newItems[idx].expiryDate = e.target.value; 
                               setGrnItems(newItems);
                             }}
                           />

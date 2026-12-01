@@ -27,8 +27,9 @@ export default function ExpiryAlertsView({ currentUser }: { currentUser?: any })
   const alerts: (ExpiryAlertItem & { productName: string })[] = [];
 
   for (const p of products) {
-    // Check main product with expiry_date
-    if (p.expiry_date) {
+    const activeBatches = (p.batches || []).filter((b: any) => Number(b.stock || b.quantity || 0) > 0);
+    // Check main product with expiry_date (only when no active batches represent it)
+    if (p.expiry_date && activeBatches.length === 0 && Number(p.stock || 0) > 0) {
       const exp = new Date(p.expiry_date).getTime();
       if (!isNaN(exp) && exp <= cutoff) {
         alerts.push({
@@ -48,7 +49,7 @@ export default function ExpiryAlertsView({ currentUser }: { currentUser?: any })
     }
     // Check variants with expiry_date
     for (const v of p.variants || []) {
-      if (!v.expiry_date) continue;
+      if (!v.expiry_date || Number(v.stock || 0) <= 0) continue;
       const exp = new Date(v.expiry_date).getTime();
       if (!isNaN(exp) && exp <= cutoff) {
         alerts.push({
@@ -66,9 +67,9 @@ export default function ExpiryAlertsView({ currentUser }: { currentUser?: any })
         });
       }
     }
-    // Check product_batches
-    for (const b of p.batches || []) {
-      if (!b.expiry_date) continue;
+    // Check product_batches (skip sold-out batches)
+    for (const b of activeBatches) {
+      if (!b.expiry_date || !String(b.expiry_date).trim()) continue;
       const exp = new Date(b.expiry_date).getTime();
       if (!isNaN(exp) && exp <= cutoff) {
         alerts.push({

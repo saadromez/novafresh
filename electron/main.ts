@@ -312,6 +312,23 @@ function ensureAllSchemaColumns(database: any) {
   addCol('grn_items', 'new_wholesale_price', 'REAL DEFAULT 0');
   addCol('grn_items', 'synced', 'INTEGER DEFAULT 0');
   addCol('grn_items', 'remote_id', 'TEXT');
+  addCol('grn_items', 'expiry_date', 'TEXT');
+  addCol('grn_items', 'batch_no', 'TEXT');
+
+  // 14b. supplier_payments & product_batches
+  addCol('supplier_payments', 'grn_id', 'INTEGER');
+  addCol('supplier_payments', 'notes', 'TEXT');
+  addCol('supplier_payments', 'created_by', 'TEXT');
+  addCol('supplier_payments', 'synced', 'INTEGER DEFAULT 0');
+  addCol('supplier_payments', 'remote_id', 'TEXT');
+  addCol('supplier_payments', 'updated_at', 'TEXT');
+
+  addCol('product_batches', 'price', 'REAL DEFAULT 0');
+  addCol('product_batches', 'wholesale_price', 'REAL DEFAULT 0');
+  addCol('product_batches', 'grn_id', 'INTEGER');
+  addCol('product_batches', 'created_at', 'DATETIME DEFAULT CURRENT_TIMESTAMP');
+  addCol('product_batches', 'synced', 'INTEGER DEFAULT 0');
+  addCol('product_batches', 'remote_id', 'TEXT');
 
   // 15. product_variants
   addCol('product_variants', 'item_code', 'TEXT');
@@ -1917,7 +1934,12 @@ ipcMain.handle('get-categories', async () => {
       let variants: any[] = [];
       try { variants = db.prepare('SELECT * FROM product_variants').all() as any[]; } catch (_) {}
       let batches: any[] = [];
-      try { batches = db.prepare('SELECT * FROM product_batches').all() as any[]; } catch (_) {}
+      try {
+        batches = db.prepare(`
+          SELECT * FROM product_batches
+          ORDER BY CASE WHEN expiry_date IS NULL OR TRIM(expiry_date) = '' THEN 1 ELSE 0 END, expiry_date ASC, id ASC
+        `).all() as any[];
+      } catch (_) {}
 
       const variantMap = new Map<number, any[]>()
       for (const v of variants as any[]) {
@@ -1953,6 +1975,57 @@ ipcMain.handle('get-categories', async () => {
           w.webContents.send('sync-completed', { success: true });
         }
       });
+    } catch (_) {}
+  }
+
+  function getEarliestActiveBatchExpiry(productId: number): string | null {
+    try {
+      const row: any = db.prepare(`
+        SELECT expiry_date FROM product_batches
+        WHERE product_id = ? AND stock > 0 AND expiry_date IS NOT NULL AND TRIM(expiry_date) != ''
+        ORDER BY expiry_date ASC, id ASC LIMIT 1
+      `).get(productId);
+      return row?.expiry_date || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function pushBatchRowToRemote(batchId: number) {
+    try {
+      const isOnline = await checkRemoteConnection(2000);
+      if (!isOnline) return;
+      const b: any = db.prepare('SELECT * FROM product_batches WHERE id = ?').get(batchId);
+      if (!b) return;
+      const pool = getRemotePool();
+      const batchRemoteId = b.remote_id || `BATCH-${b.product_id}-${b.id}`;
+      await pool.query(`
+        INSERT INTO novafreshmart_product_batches (
+          id, product_id, variant_id, batch_no, mfg_date, expiry_date, stock, cost_price, price, wholesale_price, supplier_id, grn_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
+        ON DUPLICATE KEY UPDATE
+          stock = VALUES(stock),
+          cost_price = VALUES(cost_price),
+          price = VALUES(price),
+          wholesale_price = VALUES(wholesale_price),
+          expiry_date = VALUES(expiry_date),
+          updated_at = NOW()
+      `, [
+        batchRemoteId,
+        String(b.product_id),
+        b.variant_id ? String(b.variant_id) : null,
+        b.batch_no || 'BATCH',
+        b.mfg_date || null,
+        b.expiry_date || null,
+        Number(b.stock || 0),
+        Number(b.cost_price || 0),
+        Number(b.price || 0),
+        Number(b.wholesale_price || 0),
+        b.supplier_id ? `SUP-${b.supplier_id}` : null,
+        b.grn_id ? `GRN-${b.grn_id}` : null,
+        b.created_at || getSriLankaNowString()
+      ]);
+      db.prepare('UPDATE product_batches SET synced = 1, remote_id = ? WHERE id = ?').run(batchRemoteId, b.id);
     } catch (_) {}
   }
 
@@ -2000,6 +2073,34 @@ ipcMain.handle('get-categories', async () => {
 
     const res = db.prepare('UPDATE products SET name = ?, price = ?, cost_price = ?, stock = ?, barcode = ?, item_code = ?, low_stock_alert = ?, category_id = ?, brand_id = ?, supplier_id = ?, has_variants = ?, requires_batch = ?, image_data = ?, size = ?, color = ?, expiry_date = ?, branch_id = ?, wholesale_price = ?, unit = ?, is_scale_item = ?, plu = ?, allow_price_override = ?, synced = 0 WHERE id = ?')
       .run(product.name, product.price, product.cost_price, newStock, product.barcode || null, product.item_code || null, lowStockAlert, safeCategoryId, product.brand_id || null, product.supplier_id || null, product.has_variants ? 1 : 0, product.requires_batch ? 1 : 0, product.image_data || null, product.size || null, product.color || null, product.expiry_date || null, product.branch_id || 'ALL', product.wholesale_price || 0, safeUnit, product.is_scale_item ? 1 : 0, product.plu || null, allowOverride, product.id);
+
+    const updatedBatchIds: number[] = [];
+    if (Math.abs(stockDiff) > 0.0001) {
+      try {
+        const existingBatches: any[] = db.prepare(`
+          SELECT * FROM product_batches WHERE product_id = ?
+          ORDER BY CASE WHEN expiry_date IS NULL OR TRIM(expiry_date) = '' THEN 1 ELSE 0 END, expiry_date ASC, id ASC
+        `).all(product.id);
+        if (existingBatches.length > 0) {
+          if (stockDiff > 0) {
+            const latest = existingBatches[existingBatches.length - 1];
+            db.prepare('UPDATE product_batches SET stock = stock + ?, synced = 0 WHERE id = ?').run(stockDiff, latest.id);
+            updatedBatchIds.push(latest.id);
+          } else {
+            let rem = Math.abs(stockDiff);
+            for (const b of existingBatches) {
+              if (rem <= 0) break;
+              const bStock = Number(b.stock || 0);
+              if (bStock <= 0) continue;
+              const take = Math.min(rem, bStock);
+              db.prepare('UPDATE product_batches SET stock = MAX(0, stock - ?), synced = 0 WHERE id = ?').run(take, b.id);
+              updatedBatchIds.push(b.id);
+              rem -= take;
+            }
+          }
+        }
+      } catch (_) {}
+    }
 
     const nowSriLanka = getSriLankaNowString();
     if (Math.abs(stockDiff) > 0.0001) {
@@ -2060,6 +2161,10 @@ ipcMain.handle('get-categories', async () => {
           `, [String(product.id), 'ADJUSTMENT', stockDiff, newStock, 'Manual Product Edit Stock Adjustment', 'Admin']).catch(() => {});
         }
 
+        for (const bid of updatedBatchIds) {
+          await pushBatchRowToRemote(bid);
+        }
+
         // Only mark synced=1 AFTER confirmed remote write
         db.prepare('UPDATE products SET synced = 1 WHERE id = ?').run(product.id);
         await pool.query("INSERT INTO novafreshmart_settings (key_name, value_text, updated_at) VALUES ('catalog_last_updated', NOW(), NOW()) ON DUPLICATE KEY UPDATE value_text = NOW(), updated_at = NOW()").catch(() => {});
@@ -2077,6 +2182,7 @@ ipcMain.handle('get-categories', async () => {
   })
 
   ipcMain.handle('delete-product', async (_, id) => {
+    const batchRows: any[] = db.prepare('SELECT id, remote_id FROM product_batches WHERE product_id = ?').all(id);
     const res = db.transaction(() => {
       // First delete associated variants, batches, and ledger entries
       db.prepare('DELETE FROM product_variants WHERE product_id = ?').run(id);
@@ -2092,6 +2198,11 @@ ipcMain.handle('get-categories', async () => {
       if (isOnline) {
         const pool = getRemotePool();
         await pool.query('UPDATE novafreshmart_products SET is_active = 0, updated_at = NOW() WHERE id = ?', [String(id)]);
+        await pool.query('DELETE FROM novafreshmart_product_batches WHERE product_id = ?', [String(id)]).catch(() => {});
+        for (const b of batchRows) {
+          const rid = b.remote_id || `BATCH-${id}-${b.id}`;
+          await pool.query('INSERT INTO novafreshmart_deleted_records (table_name, record_id) VALUES (?, ?)', ['product_batches', rid]).catch(() => {});
+        }
         await pool.query('INSERT INTO novafreshmart_deleted_records (table_name, record_id) VALUES (?, ?)', ['products', String(id)]);
         await pool.query('INSERT INTO novafreshmart_settings (key_name, value_text, updated_at) VALUES (\'catalog_last_updated\', NOW(), NOW()) ON DUPLICATE KEY UPDATE value_text = NOW(), updated_at = NOW()').catch(() => {});
       }
@@ -2107,9 +2218,144 @@ ipcMain.handle('get-categories', async () => {
     return db.prepare('INSERT INTO product_variants (product_id, sku, barcode, size, color, stock, cost_price, price, item_code, image_data, expiry_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(product_id, sku, barcode, size, color, stock, cost_price, price, item_code || null, image_data || null, expiry_date || null)
   })
 
-  ipcMain.handle('add-batch', (_, { product_id, variant_id, batch_no, mfg_date, expiry_date, stock, cost_price, supplier_id }) => {
-    return db.prepare('INSERT INTO product_batches (product_id, variant_id, batch_no, mfg_date, expiry_date, stock, cost_price, supplier_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(product_id, variant_id || null, batch_no, mfg_date || null, expiry_date, stock, cost_price, supplier_id || null)
-  })
+  ipcMain.handle('add-batch', async (_, { product_id, variant_id, batch_no, mfg_date, expiry_date, stock, cost_price, price, wholesale_price, supplier_id }) => {
+    const config = getTerminalConfig(db);
+    const termId = config.current_terminal_id || 'TERM-01';
+    const prod: any = db.prepare('SELECT * FROM products WHERE id = ?').get(product_id);
+    if (!prod) throw new Error('Product not found');
+
+    const batchStock = Number(stock || 0);
+    const batchCost = Number(cost_price ?? prod.cost_price ?? 0);
+    const batchPrice = Number(price ?? prod.price ?? 0);
+    const batchWs = Number(wholesale_price ?? prod.wholesale_price ?? 0);
+    const expStr = expiry_date ? String(expiry_date) : '';
+    const batchCode = (batch_no || '').trim() || `B-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${Math.floor(Math.random() * 900 + 100)}`;
+    const nowSriLanka = getSriLankaNowString();
+
+    const newBatchId = db.transaction(() => {
+      // Preserve any existing unbatched rack stock as OLD-STOCK batch first
+      const existingSumRow: any = db.prepare('SELECT COALESCE(SUM(stock), 0) as s FROM product_batches WHERE product_id = ? AND stock > 0').get(product_id);
+      const unbatched = Math.max(0, Number(prod.stock || 0) - Number(existingSumRow?.s || 0));
+      if (unbatched > 0.0001) {
+        const oldRid = `BATCH-${termId}-${product_id}-OLD-${Date.now()}`;
+        db.prepare(`
+          INSERT INTO product_batches (product_id, variant_id, batch_no, expiry_date, stock, cost_price, price, wholesale_price, supplier_id, created_at, synced, remote_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+        `).run(product_id, variant_id || null, 'OLD-STOCK', prod.expiry_date || '', unbatched, Number(prod.cost_price || 0), Number(prod.price || 0), Number(prod.wholesale_price || 0), prod.supplier_id || null, nowSriLanka, oldRid);
+      }
+
+      const rid = `BATCH-${termId}-${product_id}-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+      const ins = db.prepare(`
+        INSERT INTO product_batches (product_id, variant_id, batch_no, mfg_date, expiry_date, stock, cost_price, price, wholesale_price, supplier_id, created_at, synced, remote_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+      `).run(product_id, variant_id || null, batchCode, mfg_date || null, expStr, batchStock, batchCost, batchPrice, batchWs, supplier_id || null, nowSriLanka, rid);
+
+      const newTotalStock = Number(prod.stock || 0) + batchStock;
+      const earliestExp = getEarliestActiveBatchExpiry(product_id) || prod.expiry_date || null;
+      db.prepare('UPDATE products SET stock = ?, expiry_date = ?, synced = 0 WHERE id = ?').run(newTotalStock, earliestExp, product_id);
+
+      return Number(ins.lastInsertRowid);
+    })();
+
+    try {
+      const isOnline = await checkRemoteConnection(2000);
+      if (isOnline) {
+        const pool = getRemotePool();
+        const allLocalBatches: any[] = db.prepare('SELECT id FROM product_batches WHERE product_id = ? AND synced = 0').all(product_id);
+        for (const b of allLocalBatches) {
+          await pushBatchRowToRemote(b.id);
+        }
+        const updatedProd: any = db.prepare('SELECT * FROM products WHERE id = ?').get(product_id);
+        if (updatedProd) {
+          await pool.query('UPDATE novafreshmart_products SET stock = ?, expiry_date = ?, updated_at = NOW() WHERE id = ?', [updatedProd.stock, updatedProd.expiry_date || null, String(product_id)]).catch(() => {});
+          db.prepare('UPDATE products SET synced = 1 WHERE id = ?').run(product_id);
+        }
+        await pool.query("INSERT INTO novafreshmart_settings (key_name, value_text, updated_at) VALUES ('catalog_last_updated', NOW(), NOW()) ON DUPLICATE KEY UPDATE value_text = NOW(), updated_at = NOW()").catch(() => {});
+      }
+    } catch (_) {}
+
+    broadcastCatalogUpdated();
+    return { id: newBatchId };
+  });
+
+  ipcMain.handle('update-batch', async (_, batch: any) => {
+    const existing: any = db.prepare('SELECT * FROM product_batches WHERE id = ?').get(batch.id);
+    if (!existing) throw new Error('Batch not found');
+
+    const newStock = Number(batch.stock ?? existing.stock ?? 0);
+    const newCost = Number(batch.cost_price ?? existing.cost_price ?? 0);
+    const newPrice = Number(batch.price ?? existing.price ?? 0);
+    const newWs = Number(batch.wholesale_price ?? existing.wholesale_price ?? 0);
+    const newExp = batch.expiry_date !== undefined ? (batch.expiry_date || '') : (existing.expiry_date || '');
+    const newBatchNo = (batch.batch_no || existing.batch_no || 'BATCH').trim();
+    const diff = newStock - Number(existing.stock || 0);
+
+    db.transaction(() => {
+      db.prepare(`
+        UPDATE product_batches
+        SET batch_no = ?, expiry_date = ?, stock = ?, cost_price = ?, price = ?, wholesale_price = ?, synced = 0
+        WHERE id = ?
+      `).run(newBatchNo, newExp, newStock, newCost, newPrice, newWs, existing.id);
+
+      const prod: any = db.prepare('SELECT * FROM products WHERE id = ?').get(existing.product_id);
+      if (prod) {
+        const updatedStock = Math.max(0, Number(prod.stock || 0) + diff);
+        const earliestExp = getEarliestActiveBatchExpiry(existing.product_id) || prod.expiry_date || null;
+        db.prepare('UPDATE products SET stock = ?, expiry_date = ?, synced = 0 WHERE id = ?').run(updatedStock, earliestExp, existing.product_id);
+      }
+    })();
+
+    try {
+      const isOnline = await checkRemoteConnection(2000);
+      if (isOnline) {
+        const pool = getRemotePool();
+        await pushBatchRowToRemote(existing.id);
+        const prod: any = db.prepare('SELECT * FROM products WHERE id = ?').get(existing.product_id);
+        if (prod) {
+          await pool.query('UPDATE novafreshmart_products SET stock = ?, expiry_date = ?, updated_at = NOW() WHERE id = ?', [prod.stock, prod.expiry_date || null, String(prod.id)]).catch(() => {});
+          db.prepare('UPDATE products SET synced = 1 WHERE id = ?').run(prod.id);
+        }
+        await pool.query("INSERT INTO novafreshmart_settings (key_name, value_text, updated_at) VALUES ('catalog_last_updated', NOW(), NOW()) ON DUPLICATE KEY UPDATE value_text = NOW(), updated_at = NOW()").catch(() => {});
+      }
+    } catch (_) {}
+
+    broadcastCatalogUpdated();
+    return { success: true };
+  });
+
+  ipcMain.handle('delete-batch', async (_, batchId: number) => {
+    const existing: any = db.prepare('SELECT * FROM product_batches WHERE id = ?').get(batchId);
+    if (!existing) return { success: true };
+    const remoteId = existing.remote_id || `BATCH-${existing.product_id}-${existing.id}`;
+
+    db.transaction(() => {
+      db.prepare('DELETE FROM product_batches WHERE id = ?').run(batchId);
+      const prod: any = db.prepare('SELECT * FROM products WHERE id = ?').get(existing.product_id);
+      if (prod) {
+        const updatedStock = Math.max(0, Number(prod.stock || 0) - Number(existing.stock || 0));
+        const earliestExp = getEarliestActiveBatchExpiry(existing.product_id);
+        db.prepare('UPDATE products SET stock = ?, expiry_date = ?, synced = 0 WHERE id = ?').run(updatedStock, earliestExp, existing.product_id);
+      }
+    })();
+
+    try {
+      const isOnline = await checkRemoteConnection(2000);
+      if (isOnline) {
+        const pool = getRemotePool();
+        await pool.query('DELETE FROM novafreshmart_product_batches WHERE id = ?', [remoteId]).catch(() => {});
+        await pool.query('INSERT INTO novafreshmart_deleted_records (table_name, record_id) VALUES (?, ?)', ['product_batches', remoteId]).catch(() => {});
+        const prod: any = db.prepare('SELECT * FROM products WHERE id = ?').get(existing.product_id);
+        if (prod) {
+          await pool.query('UPDATE novafreshmart_products SET stock = ?, expiry_date = ?, updated_at = NOW() WHERE id = ?', [prod.stock, prod.expiry_date || null, String(prod.id)]).catch(() => {});
+          db.prepare('UPDATE products SET synced = 1 WHERE id = ?').run(prod.id);
+        }
+        await pool.query("INSERT INTO novafreshmart_settings (key_name, value_text, updated_at) VALUES ('catalog_last_updated', NOW(), NOW()) ON DUPLICATE KEY UPDATE value_text = NOW(), updated_at = NOW()").catch(() => {});
+      }
+    } catch (_) {}
+
+    broadcastCatalogUpdated();
+    return { success: true };
+  });
 
   ipcMain.on('show-alert', (event, msg) => {
   const { dialog } = require('electron');
@@ -2840,10 +3086,9 @@ ipcMain.handle('audit-shift-actual-cash', async (_, { sessionId, shiftId, actual
   const cashSales = Number(sess?.cash_sales || remoteShift?.cash_sales || 0);
   const cashIn = Number(sess?.cash_in || remoteShift?.cash_in || 0);
   const cashOut = Number(sess?.cash_out || remoteShift?.cash_out || 0);
-  const totalRefunds = Number(sess?.total_refunds || remoteShift?.total_refunds || 0);
 
-  // Expected Cash = Opening Balance + Cash Sales + Cash In - Cash Out - Refunds
-  const expectedCash = openingCash + cashSales + cashIn - cashOut - totalRefunds;
+  // Expected Cash = Opening Balance + Net Cash Sales + Cash In - Cash Out
+  const expectedCash = openingCash + cashSales + cashIn - cashOut;
   const discrepancy = actual - expectedCash;
   const auditNote = `Audited by ${auditedBy}${notes ? ': ' + notes : ''}`;
 
@@ -2987,6 +3232,10 @@ ipcMain.handle('checkout', async (_, {
   const cPaid = Number(cashPaid || (method === 'Cash' ? finalTotal : 0));
   const cdPaid = Number(cardPaid || (method === 'Card' ? finalTotal : 0));
   const oPaid = Number(otherPaid || (method !== 'Cash' && method !== 'Card' ? finalTotal : 0));
+  const netCashReceived = String(method || '').toUpperCase() === 'CASH'
+    ? Number(finalTotal || 0)
+    : (cPaid !== 0 ? (cPaid - Number(changeReturned || 0)) : 0);
+  const modifiedBatchIds: number[] = [];
 
   const transaction = db.transaction((cartItemsToSave) => {
     const info = invoiceStmt.run(
@@ -3009,7 +3258,7 @@ ipcMain.handle('checkout', async (_, {
       db.prepare('UPDATE invoices SET invoice_no = ? WHERE id = ?').run(`INV-${invoiceId}`, invoiceId);
     } catch (_) {}
 
-    // Update active session sales totals in local SQLite so terminal immediately reflects live sales
+    // Update active session sales totals in local SQLite using netCashReceived (excluding change returned)
     if (resolvedSessionId) {
       try {
         const isRef = (Number(finalTotal || 0) < 0) || String(saleType).toUpperCase() === 'REFUND';
@@ -3024,10 +3273,10 @@ ipcMain.handle('checkout', async (_, {
               card_sales = COALESCE(card_sales, 0) + ?,
               other_sales = COALESCE(other_sales, 0) + ?,
               total_refunds = COALESCE(total_refunds, 0) + ?,
-              expected_cash = COALESCE(expected_cash, opening_cash) + ?,
+              expected_cash = COALESCE(opening_cash, 0) + (COALESCE(cash_sales, 0) + ?) + COALESCE(cash_in, 0) - COALESCE(cash_out, 0),
               synced = 0
           WHERE id = ?
-        `).run(Number(finalTotal || 0), cPaid, cdPaid, oPaid, refAmt, cPaid, resolvedSessionId);
+        `).run(Number(finalTotal || 0), netCashReceived, cdPaid, oPaid, refAmt, netCashReceived, resolvedSessionId);
       } catch (err) {
         console.warn('Could not update session sales in checkout:', err);
       }
@@ -3139,13 +3388,13 @@ ipcMain.handle('checkout', async (_, {
         let type = 'SALE';
         let change = -Number(item.quantity || 0);
         let notes = `Invoice #${invoiceId}`;
+        let usedCostPrice: number | null = null;
 
         if (isReturn) {
           if (isDamaged) {
             type = 'DAMAGE';
             change = 0; // Damaged items are not restored into salable stock
             notes = `Invoice #${invoiceId} (Damaged Return - Not Restocked)`;
-            // Do NOT increment stock for damaged goods
           } else {
             type = isExchange ? 'EXCHANGE' : 'REFUND';
             change = Math.abs(Number(item.quantity || 0));
@@ -3156,20 +3405,74 @@ ipcMain.handle('checkout', async (_, {
             } else {
               deductProductStmt.run({ quantity: item.quantity, id: item.id });
             }
+            // Restore stock to batch if product uses batches
+            try {
+              if (item.batchId) {
+                db.prepare('UPDATE product_batches SET stock = stock + ?, synced = 0 WHERE id = ?').run(change, item.batchId);
+                modifiedBatchIds.push(Number(item.batchId));
+              } else {
+                const latestBatch: any = db.prepare('SELECT id FROM product_batches WHERE product_id = ? ORDER BY id DESC LIMIT 1').get(item.id);
+                if (latestBatch) {
+                  db.prepare('UPDATE product_batches SET stock = stock + ?, synced = 0 WHERE id = ?').run(change, latestBatch.id);
+                  modifiedBatchIds.push(Number(latestBatch.id));
+                }
+              }
+            } catch (_) {}
           }
         } else {
           // Normal sale or exchange new item
-          notes = `Invoice #${invoiceId}${isExchange ? ' (Exchange Purchase)' : ''}`;
+          notes = `Invoice #${invoiceId}${isExchange ? ' (Exchange Purchase)' : ''}${item.batchNo ? ` [Batch: ${item.batchNo}]` : ''}`;
           if (item.variantId) {
             deductVariantStmt.run({ quantity: item.quantity, variantId: item.variantId });
             deductProductStmt.run({ quantity: item.quantity, id: item.id });
           } else {
             deductProductStmt.run({ quantity: item.quantity, id: item.id });
           }
+
+          // Deduct from specific batch if chosen, or FEFO across active batches
+          try {
+            let rem = Number(item.quantity || 0);
+            if (item.batchId) {
+              const targetBatch: any = db.prepare('SELECT * FROM product_batches WHERE id = ?').get(item.batchId);
+              if (targetBatch) {
+                usedCostPrice = Number(targetBatch.cost_price || 0);
+                const avail = Math.max(0, Number(targetBatch.stock || 0));
+                const take = Math.min(rem, avail);
+                if (take > 0) {
+                  db.prepare('UPDATE product_batches SET stock = MAX(0, stock - ?), synced = 0 WHERE id = ?').run(take, targetBatch.id);
+                  modifiedBatchIds.push(Number(targetBatch.id));
+                  rem -= take;
+                }
+              }
+            }
+            if (rem > 0) {
+              const fefoBatches: any[] = db.prepare(`
+                SELECT * FROM product_batches
+                WHERE product_id = ? AND stock > 0
+                ORDER BY CASE WHEN expiry_date IS NULL OR TRIM(expiry_date) = '' THEN 1 ELSE 0 END, expiry_date ASC, id ASC
+              `).all(item.id);
+              for (const b of fefoBatches) {
+                if (rem <= 0) break;
+                if (usedCostPrice === null) usedCostPrice = Number(b.cost_price || 0);
+                const take = Math.min(rem, Number(b.stock || 0));
+                if (take > 0) {
+                  db.prepare('UPDATE product_batches SET stock = MAX(0, stock - ?), synced = 0 WHERE id = ?').run(take, b.id);
+                  modifiedBatchIds.push(Number(b.id));
+                  rem -= take;
+                }
+              }
+            }
+            // Keep product's primary expiry_date aligned with earliest remaining active batch
+            const earliestExp = getEarliestActiveBatchExpiry(item.id);
+            if (earliestExp) {
+              db.prepare('UPDATE products SET expiry_date = ? WHERE id = ?').run(earliestExp, item.id);
+            }
+          } catch (_) {}
         }
 
         const p = db.prepare('SELECT stock, cost_price FROM products WHERE id = ?').get(item.id) as any;
-        ledgerStmt.run(item.id, type, invoiceId, change, p?.stock || 0, p?.cost_price || 0, notes, cashier, nowStr);
+        const ledgerCost = usedCostPrice !== null ? usedCostPrice : (Number(item.cost_price || p?.cost_price || 0));
+        ledgerStmt.run(item.id, type, invoiceId, change, p?.stock || 0, ledgerCost, notes, cashier, nowStr);
       }
     }
   })
@@ -3289,10 +3592,22 @@ ipcMain.handle('checkout', async (_, {
         } catch (_) {}
       }
 
-      // 3. Mark local invoice as synced
+      // 3. Push modified batch stocks and updated earliest expiry date
+      for (const bid of Array.from(new Set(modifiedBatchIds))) {
+        await pushBatchRowToRemote(bid);
+      }
+      for (const item of cartItems) {
+        if (!item.id || item.id <= 0) continue;
+        const earliestExp = getEarliestActiveBatchExpiry(item.id);
+        if (earliestExp) {
+          await pool.query('UPDATE novafreshmart_products SET expiry_date = ? WHERE id = ?', [earliestExp, String(item.id)]).catch(() => {});
+        }
+      }
+
+      // 4. Mark local invoice as synced
       db.prepare('UPDATE invoices SET synced = 1, remote_id = ?, invoice_no = ? WHERE id = ?').run(remoteSaleId, invoiceNumber, invoiceId);
 
-      // 4. Bump catalog_last_updated so all other devices immediately pull live stock
+      // 5. Bump catalog_last_updated so all other devices immediately pull live stock
       await pool.query("INSERT INTO novafreshmart_settings (key_name, value_text, updated_at) VALUES ('catalog_last_updated', NOW(), NOW()) ON DUPLICATE KEY UPDATE value_text = NOW(), updated_at = NOW()").catch(() => {});
     }
   } catch (e: any) {
@@ -3603,33 +3918,54 @@ ipcMain.handle('get-terminal-details', async (_, terminalId) => {
         let activeSession: any = null;
         if (remoteActiveShifts && remoteActiveShifts.length > 0) {
           const rawShift = remoteActiveShifts[0];
-          // Real-time sales during this active shift
+          const numSuffix = String(rawShift.id || '').split('-').pop() || String(rawShift.id || '');
+          // Real-time sales during this active shift (net cash = total for CASH, cash_paid - change_returned for split)
           const [salesStats]: any = await pool.query(`
             SELECT 
               COUNT(*) as total_bills,
               COALESCE(SUM(total), 0) as gross_sales,
-              COALESCE(SUM(cash_paid), 0) as cash_sales,
-              COALESCE(SUM(card_paid), 0) as card_sales
+              COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' THEN total WHEN cash_paid != 0 THEN (cash_paid - COALESCE(change_returned, 0)) ELSE 0 END), 0) as cash_sales,
+              COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' THEN total ELSE card_paid END), 0) as card_sales,
+              COALESCE(SUM(CASE WHEN UPPER(payment_method) NOT IN ('CASH', 'CARD') THEN total ELSE other_paid END), 0) as other_sales
             FROM novafreshmart_sales
             WHERE terminal_id = ? 
-              AND (shift_id = ? OR (created_at >= ? AND (created_at <= ? OR ? IS NULL)))
+              AND (shift_id = ? OR shift_id = ? OR (created_at >= ? AND (created_at <= ? OR ? IS NULL)))
           `, [
             terminalId,
             rawShift.id,
+            numSuffix,
             rawShift.opened_at,
             rawShift.closed_at,
             rawShift.closed_at
           ]);
 
+          const [txStats]: any = await pool.query(`
+            SELECT
+              COALESCE(SUM(CASE WHEN UPPER(type) = 'CASH_IN' THEN amount ELSE 0 END), 0) as cash_in,
+              COALESCE(SUM(CASE WHEN UPPER(type) IN ('CASH_OUT', 'EXPENSE') THEN amount ELSE 0 END), 0) as cash_out
+            FROM novafreshmart_session_transactions
+            WHERE shift_id = ? OR shift_id = ? OR (terminal_id = ? AND created_at >= ? AND (created_at <= ? OR ? IS NULL))
+          `, [rawShift.id, numSuffix, terminalId, rawShift.opened_at, rawShift.closed_at, rawShift.closed_at]).catch(() => [[]]);
+
           const ss = (salesStats && salesStats[0]) || {};
-          const liveSales = Number(ss.gross_sales || rawShift.total_sales || 0);
+          const tx = (txStats && txStats[0]) || {};
+          const liveSales = Number(ss.gross_sales ?? rawShift.total_sales ?? 0);
           const liveBills = Number(ss.total_bills || 0);
-          const liveCash = Number(ss.cash_sales || rawShift.cash_sales || 0);
+          const liveCash = Number(ss.cash_sales ?? rawShift.cash_sales ?? 0);
+          const liveCard = Number(ss.card_sales ?? rawShift.card_sales ?? 0);
+          const liveOther = Number(ss.other_sales ?? rawShift.other_sales ?? 0);
+          const liveCashIn = Number(tx.cash_in ?? rawShift.cash_in ?? 0);
+          const liveCashOut = Number(tx.cash_out ?? rawShift.cash_out ?? 0);
           const openCash = Number(rawShift.opening_cash || 0);
-          const expectedCash = openCash + liveCash + Number(rawShift.cash_in || 0) - Number(rawShift.cash_out || 0);
+          const expectedCash = openCash + liveCash + liveCashIn - liveCashOut;
 
           activeSession = {
             ...rawShift,
+            cash_sales: liveCash,
+            card_sales: liveCard,
+            other_sales: liveOther,
+            cash_in: liveCashIn,
+            cash_out: liveCashOut,
             live_sales: liveSales,
             live_bills: liveBills,
             live_cash: liveCash,
@@ -3672,8 +4008,8 @@ ipcMain.handle('get-terminal-details', async (_, terminalId) => {
           SELECT 
             COUNT(*) as total_bills,
             COALESCE(SUM(total), 0) as gross_revenue,
-            COALESCE(SUM(cash_paid), 0) as cash_revenue,
-            COALESCE(SUM(card_paid), 0) as card_revenue
+            COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' THEN total WHEN cash_paid != 0 THEN (cash_paid - COALESCE(change_returned, 0)) ELSE 0 END), 0) as cash_revenue,
+            COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' THEN total ELSE card_paid END), 0) as card_revenue
           FROM novafreshmart_sales 
           WHERE terminal_id = ?
         `, [terminalId]);
@@ -3687,8 +4023,8 @@ ipcMain.handle('get-terminal-details', async (_, terminalId) => {
             const cashIn = Number(s.cash_in || 0);
             const cashOut = Number(s.cash_out || 0);
             const refunds = Number(s.total_refunds || 0);
-            const computedExpected = openCash + cashSales + cashIn - cashOut - refunds;
-            const expectedCash = Number(s.expected_cash || 0) > 0 ? Number(s.expected_cash) : computedExpected;
+            const computedExpected = openCash + cashSales + cashIn - cashOut;
+            const expectedCash = computedExpected;
             const rawActual = s.actual_cash != null ? Number(s.actual_cash) : (s.closing_cash != null ? Number(s.closing_cash) : null);
             const isClosed = s.status === 'CLOSED' || s.status === 'closed' || Boolean(s.closed_at);
             const isAudited = Boolean(s.is_audited || (s.notes && s.notes.includes('Audit')));
@@ -3764,8 +4100,8 @@ ipcMain.handle('get-terminal-details', async (_, terminalId) => {
       SELECT 
         COUNT(*) as total_bills,
         COALESCE(SUM(total), 0) as gross_revenue,
-        COALESCE(SUM(cash_paid), 0) as cash_revenue,
-        COALESCE(SUM(card_paid), 0) as card_revenue
+        COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' THEN total WHEN cash_paid != 0 THEN (cash_paid - COALESCE(change_returned, 0)) ELSE 0 END), 0) as cash_revenue,
+        COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' THEN total ELSE card_paid END), 0) as card_revenue
       FROM invoices 
       WHERE terminal_id = ?
     `).get(terminalId);
@@ -3773,12 +4109,16 @@ ipcMain.handle('get-terminal-details', async (_, terminalId) => {
     let activeSessionSales = 0;
     let activeSessionBills = 0;
     let activeSessionCash = 0;
+    let activeSessionCard = 0;
+    let activeSessionOther = 0;
     if (activeSession) {
       const sessStats: any = db.prepare(`
         SELECT 
           COUNT(*) as cnt, 
           COALESCE(SUM(total), 0) as total_sum,
-          COALESCE(SUM(cash_paid), 0) as cash_sum
+          COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' THEN total WHEN cash_paid != 0 THEN (cash_paid - COALESCE(change_returned, 0)) ELSE 0 END), 0) as cash_sum,
+          COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' THEN total ELSE card_paid END), 0) as card_sum,
+          COALESCE(SUM(CASE WHEN UPPER(payment_method) NOT IN ('CASH', 'CARD') THEN total ELSE other_paid END), 0) as other_sum
         FROM invoices 
         WHERE terminal_id = ? 
           AND (session_id = ? OR (session_id IS NULL AND created_at >= ? AND (created_at <= ? OR ? IS NULL)))
@@ -3793,6 +4133,8 @@ ipcMain.handle('get-terminal-details', async (_, terminalId) => {
         activeSessionBills = sessStats.cnt || 0;
         activeSessionSales = sessStats.total_sum || 0;
         activeSessionCash = sessStats.cash_sum || 0;
+        activeSessionCard = sessStats.card_sum || 0;
+        activeSessionOther = sessStats.other_sum || 0;
       }
     }
 
@@ -3805,8 +4147,8 @@ ipcMain.handle('get-terminal-details', async (_, terminalId) => {
           SELECT
             COALESCE(SUM(CASE WHEN type = 'CASH_IN' THEN amount ELSE 0 END), 0) as cash_in,
             COALESCE(SUM(CASE WHEN type = 'CASH_OUT' OR type = 'EXPENSE' THEN amount ELSE 0 END), 0) as cash_out
-          FROM session_transactions WHERE session_id = ?
-        `).get(activeSession.id);
+          FROM session_transactions WHERE session_id = ? OR shift_id = ?
+        `).get(activeSession.id, activeSession.remote_id || `SH-${activeSession.branch_id || 'BR-MAIN'}-${terminalId}-${activeSession.id}`);
         activeSessionCashIn = Number(txStats2?.cash_in || 0);
         activeSessionCashOut = Number(txStats2?.cash_out || 0);
       } catch (_) {}
@@ -3820,6 +4162,9 @@ ipcMain.handle('get-terminal-details', async (_, terminalId) => {
       terminal,
       activeSession: activeSession ? { 
         ...activeSession, 
+        cash_sales: activeSessionCash,
+        card_sales: activeSessionCard,
+        other_sales: activeSessionOther,
         live_sales: activeSessionSales, 
         live_bills: activeSessionBills,
         live_cash: activeSessionCash,
@@ -3834,8 +4179,8 @@ ipcMain.handle('get-terminal-details', async (_, terminalId) => {
         const cashIn = Number(s.cash_in || 0);
         const cashOut = Number(s.cash_out || 0);
         const refunds = Number(s.total_refunds || 0);
-        const computedExpected = openCash + cashSales + cashIn - cashOut - refunds;
-        const expectedCash = Number(s.expected_cash || 0) > 0 ? Number(s.expected_cash) : computedExpected;
+        const computedExpected = openCash + cashSales + cashIn - cashOut;
+        const expectedCash = computedExpected;
         const rawActual = s.actual_cash != null ? Number(s.actual_cash) : (s.closing_cash != null ? Number(s.closing_cash) : null);
         const isClosed = s.status === 'CLOSED' || s.status === 'closed' || Boolean(s.closed_at);
         const isAudited = Boolean(s.is_audited || (s.notes && s.notes.includes('Audit')));
@@ -4813,6 +5158,63 @@ ipcMain.handle('get-custom-bill-items', async () => {
   }
 });
 
+function normalizePrefixedId(rawId: any, prefix: string): number {
+  const s = String(rawId || '').trim();
+  if (!s) return 0;
+  const stripped = s.startsWith(prefix) ? s.slice(prefix.length) : s;
+  const n = Number(stripped);
+  if (!isNaN(n) && n > 0) return n;
+  let h = 0;
+  for (let i = 0; i < s.length; i++) {
+    h = ((h << 5) - h) + s.charCodeAt(i);
+    h |= 0;
+  }
+  return Math.abs(h) || 1;
+}
+
+function resolveLocalSupplierId(rawId: any): number | null {
+  if (rawId === null || rawId === undefined || rawId === '') return null;
+  const s = String(rawId).trim();
+  const num = normalizePrefixedId(s, 'SUP-');
+  const row: any = db.prepare('SELECT id FROM suppliers WHERE id = ? OR remote_id = ? OR remote_id = ? LIMIT 1')
+    .get(num, s, `SUP-${num}`);
+  if (row) return Number(row.id);
+  return num > 0 ? num : null;
+}
+
+function recalculateSupplierBalance(supplierId: number): number {
+  try {
+    const supp: any = db.prepare('SELECT id, opening_balance FROM suppliers WHERE id = ?').get(supplierId);
+    if (!supp) return 0;
+    const poRow: any = db.prepare(`
+      SELECT COALESCE(SUM(
+        CASE
+          WHEN COALESCE(po.total_amount, po.total_cost, 0) > 0 THEN COALESCE(po.total_amount, po.total_cost, 0)
+          ELSE COALESCE((SELECT SUM(COALESCE(g.total_amount, g.total_cost, 0)) FROM grn g WHERE g.po_id = po.id AND g.status = 'APPROVED'), 0)
+        END
+      ), 0) as total
+      FROM purchase_orders po
+      WHERE po.supplier_id = ? AND po.status NOT IN ('DRAFT', 'REJECTED', 'CANCELLED')
+    `).get(supplierId);
+    const directGrnRow: any = db.prepare(`
+      SELECT COALESCE(SUM(COALESCE(total_amount, total_cost, 0)), 0) as total
+      FROM grn
+      WHERE supplier_id = ? AND (po_id IS NULL OR po_id = 0) AND status = 'APPROVED'
+    `).get(supplierId);
+    const payRow: any = db.prepare(`
+      SELECT COALESCE(SUM(amount), 0) as total
+      FROM supplier_payments
+      WHERE supplier_id = ? AND COALESCE(status, 'CLEARED') != 'BOUNCED'
+    `).get(supplierId);
+
+    const balance = Number(supp.opening_balance || 0) + Number(poRow?.total || 0) + Number(directGrnRow?.total || 0) - Number(payRow?.total || 0);
+    db.prepare('UPDATE suppliers SET current_balance = ?, synced = 0 WHERE id = ?').run(balance, supplierId);
+    return balance;
+  } catch (_) {
+    return 0;
+  }
+}
+
 ipcMain.handle('get-suppliers', async () => {
   try {
     const isOnline = await checkRemoteConnection(1500);
@@ -4820,45 +5222,46 @@ ipcMain.handle('get-suppliers', async () => {
       const pool = getRemotePool();
       const [remoteSupps]: any = await pool.query('SELECT * FROM novafreshmart_suppliers ORDER BY name ASC');
       if (Array.isArray(remoteSupps) && remoteSupps.length > 0) {
-        setTimeout(() => {
-          try {
-            const insSupp = db.prepare(`
-              INSERT INTO suppliers (id, name, contact, contact_person, phone, email, address, opening_balance, current_balance, synced)
-              VALUES (@id, @name, @contact, @contact_person, @phone, @email, @address, @opening_balance, @current_balance, 1)
-              ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                contact = excluded.contact,
-                contact_person = excluded.contact_person,
-                phone = excluded.phone,
-                email = excluded.email,
-                address = excluded.address,
-                opening_balance = excluded.opening_balance,
-                current_balance = excluded.current_balance,
-                synced = 1
-            `);
-            db.transaction(() => {
-              for (const rs of remoteSupps) {
-                const numId = Number(rs.id);
-                if (!isNaN(numId) && numId > 0) {
-                  insSupp.run({
-                    id: numId,
-                    name: rs.name,
-                    contact: rs.phone || rs.contact_person || '',
-                    contact_person: rs.contact_person || '',
-                    phone: rs.phone || '',
-                    email: rs.email || '',
-                    address: rs.address || '',
-                    opening_balance: Number(rs.opening_balance || 0),
-                    current_balance: Number(rs.current_balance || 0)
-                  });
-                }
+        const insSupp = db.prepare(`
+          INSERT INTO suppliers (id, name, contact, contact_person, phone, email, address, opening_balance, current_balance, synced, remote_id)
+          VALUES (@id, @name, @contact, @contact_person, @phone, @email, @address, @opening_balance, @current_balance, 1, @remote_id)
+          ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            contact = excluded.contact,
+            contact_person = excluded.contact_person,
+            phone = excluded.phone,
+            email = excluded.email,
+            address = excluded.address,
+            opening_balance = excluded.opening_balance,
+            current_balance = excluded.current_balance,
+            remote_id = excluded.remote_id,
+            synced = 1
+        `);
+        try {
+          db.transaction(() => {
+            for (const rs of remoteSupps) {
+              const numId = normalizePrefixedId(rs.id, 'SUP-');
+              if (numId > 0) {
+                insSupp.run({
+                  id: numId,
+                  name: rs.name,
+                  contact: rs.phone || rs.contact_person || '',
+                  contact_person: rs.contact_person || '',
+                  phone: rs.phone || '',
+                  email: rs.email || '',
+                  address: rs.address || '',
+                  opening_balance: Number(rs.opening_balance || 0),
+                  current_balance: Number(rs.current_balance || 0),
+                  remote_id: String(rs.id)
+                });
               }
-            })();
-          } catch (_) {}
-        }, 10);
+            }
+          })();
+        } catch (_) {}
 
         return remoteSupps.map((s: any) => ({
-          id: Number(s.id) || s.id,
+          id: normalizePrefixedId(s.id, 'SUP-'),
+          remote_id: String(s.id),
           name: s.name,
           contact: s.phone || s.contact_person || '',
           contact_person: s.contact_person || '',
@@ -4873,7 +5276,7 @@ ipcMain.handle('get-suppliers', async () => {
   } catch (err: any) {
     console.warn('[get-suppliers] Remote fallback to local:', err.message);
   }
-  return db.prepare('SELECT * FROM suppliers').all()
+  return db.prepare('SELECT * FROM suppliers ORDER BY name ASC').all()
 })
 
 ipcMain.handle('add-supplier', async (_, supplier: any = {}) => {
@@ -5287,7 +5690,8 @@ ipcMain.handle('update-po-status', async (_, { id, status, approvedBy, rejection
       if (isOnline) {
         const pool = getRemotePool();
         const [remotePOs]: any = await pool.query(`
-          SELECT po.*, s.name as supplier_name
+          SELECT po.*, s.name as supplier_name,
+                 COALESCE(NULLIF(po.total_amount, 0), (SELECT MAX(g.total_cost) FROM novafreshmart_grn g WHERE g.po_id = po.id), 0) as resolved_total
           FROM novafreshmart_purchase_orders po
           LEFT JOIN novafreshmart_suppliers s ON s.id = po.supplier_id
           ORDER BY po.created_at DESC LIMIT 100
@@ -5295,10 +5699,11 @@ ipcMain.handle('update-po-status', async (_, { id, status, approvedBy, rejection
         if (Array.isArray(remotePOs) && remotePOs.length > 0) {
           return remotePOs.map((po: any) => ({
             ...po,
-            id: Number(String(po.id).replace(/^PO-/, '')) || po.id,
+            id: normalizePrefixedId(po.id, 'PO-'),
+            supplier_id: po.supplier_id ? normalizePrefixedId(po.supplier_id, 'SUP-') : null,
             remote_id: String(po.id),
-            total_cost: Number(po.total_cost || 0),
-            total_amount: Number(po.total_amount || 0)
+            total_cost: Number(po.resolved_total || po.total_cost || po.total_amount || 0),
+            total_amount: Number(po.resolved_total || po.total_amount || po.total_cost || 0)
           }));
         }
       }
@@ -5331,7 +5736,7 @@ ipcMain.handle('get-grns', async () => {
     if (isOnline) {
       const pool = getRemotePool();
       const [remoteGRNs]: any = await pool.query(`
-        SELECT g.*, COALESCE(g.total_amount, g.total_cost, 0) as display_total, s.name as supplier_name
+        SELECT g.*, COALESCE(g.total_cost, 0) as display_total, s.name as supplier_name
         FROM novafreshmart_grn g
         LEFT JOIN novafreshmart_suppliers s ON s.id = g.supplier_id
         ORDER BY g.received_at DESC LIMIT 100
@@ -5339,11 +5744,13 @@ ipcMain.handle('get-grns', async () => {
       if (Array.isArray(remoteGRNs) && remoteGRNs.length > 0) {
         return remoteGRNs.map((g: any) => ({
           ...g,
-          id: Number(String(g.id).replace(/^GRN-/, '')) || g.id,
+          id: normalizePrefixedId(g.id, 'GRN-'),
+          po_id: g.po_id ? normalizePrefixedId(g.po_id, 'PO-') : null,
+          supplier_id: g.supplier_id ? normalizePrefixedId(g.supplier_id, 'SUP-') : null,
           remote_id: String(g.id),
           total_cost: Number(g.total_cost || 0),
-          total_amount: Number(g.total_amount || g.total_cost || 0),
-          display_total: Number(g.display_total || 0),
+          total_amount: Number(g.total_cost || 0),
+          display_total: Number(g.display_total || g.total_cost || 0),
           received_date: g.received_at,
           created_at: g.received_at
         }));
@@ -5510,9 +5917,97 @@ ipcMain.handle('get-grn-items', async (_, grnId) => {
   }
 })
 
+function recordGrnBatchForItem(params: {
+  productId: number;
+  variantId?: number | null;
+  totalQty: number;
+  costToApply: number;
+  newSalePrice: number;
+  newWholesalePrice: number;
+  expiryDate?: string | null;
+  batchNo?: string | null;
+  supplierId?: number | null;
+  grnId: number;
+  termId: string;
+  nowSriLanka: string;
+}): number[] {
+  const createdBatchIds: number[] = [];
+  if (params.variantId || params.totalQty <= 0) return createdBatchIds;
+
+  const oldProd: any = db.prepare('SELECT * FROM products WHERE id = ?').get(params.productId);
+  if (!oldProd) return createdBatchIds;
+
+  const existingBatches: any[] = db.prepare('SELECT * FROM product_batches WHERE product_id = ?').all(params.productId);
+  const activeBatchSum = existingBatches
+    .filter((b: any) => Number(b.stock || 0) > 0)
+    .reduce((sum: number, b: any) => sum + Number(b.stock || 0), 0);
+  const unbatchedStock = Math.max(0, Number(oldProd.stock || 0) - activeBatchSum);
+
+  const finalSalePrice = params.newSalePrice > 0 ? params.newSalePrice : Number(oldProd.price || 0);
+  const finalWsPrice = params.newWholesalePrice > 0 ? params.newWholesalePrice : Number(oldProd.wholesale_price || 0);
+  const expStr = params.expiryDate ? String(params.expiryDate).trim() : '';
+  const oldExpStr = oldProd.expiry_date ? String(oldProd.expiry_date).trim() : '';
+  const batchNoClean = params.batchNo ? String(params.batchNo).trim() : '';
+
+  const priceOrExpDiffers =
+    Math.abs(finalSalePrice - Number(oldProd.price || 0)) > 0.01 ||
+    Math.abs(params.costToApply - Number(oldProd.cost_price || 0)) > 0.01 ||
+    Math.abs(finalWsPrice - Number(oldProd.wholesale_price || 0)) > 0.01 ||
+    (expStr !== '' && expStr !== oldExpStr);
+
+  if (existingBatches.length > 0 || priceOrExpDiffers || expStr !== '' || batchNoClean !== '') {
+    // Preserve remaining rack stock as an explicit OLD-STOCK batch so old price/expiry stays billable
+    if (unbatchedStock > 0.0001) {
+      const oldRemoteId = `BATCH-${params.termId}-${params.productId}-OLD-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+      const oldIns = db.prepare(`
+        INSERT INTO product_batches (product_id, variant_id, batch_no, expiry_date, stock, cost_price, price, wholesale_price, supplier_id, grn_id, created_at, synced, remote_id)
+        VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, ?)
+      `).run(
+        params.productId,
+        'OLD-STOCK',
+        oldExpStr,
+        unbatchedStock,
+        Number(oldProd.cost_price || 0),
+        Number(oldProd.price || 0),
+        Number(oldProd.wholesale_price || 0),
+        oldProd.supplier_id || null,
+        params.nowSriLanka,
+        oldRemoteId
+      );
+      createdBatchIds.push(Number(oldIns.lastInsertRowid));
+    }
+
+    const newBatchCode = batchNoClean || `B-${params.nowSriLanka.slice(0, 10).replace(/-/g, '')}-G${params.grnId}`;
+    const newRemoteId = `BATCH-${params.termId}-${params.productId}-G${params.grnId}-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    const newIns = db.prepare(`
+      INSERT INTO product_batches (product_id, variant_id, batch_no, expiry_date, stock, cost_price, price, wholesale_price, supplier_id, grn_id, created_at, synced, remote_id)
+      VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+    `).run(
+      params.productId,
+      newBatchCode,
+      expStr,
+      params.totalQty,
+      params.costToApply,
+      finalSalePrice,
+      finalWsPrice,
+      params.supplierId || null,
+      params.grnId,
+      params.nowSriLanka,
+      newRemoteId
+    );
+    createdBatchIds.push(Number(newIns.lastInsertRowid));
+  }
+
+  return createdBatchIds;
+}
+
 ipcMain.handle('process-grn', async (_, { poId, supplierId, totalCost, items, invoiceNo, receivedBy, approvedBy, status }: any = {}) => {
   const isApproved = status !== 'PENDING_APPROVAL';
   const grnStatus = isApproved ? 'APPROVED' : 'PENDING_APPROVAL';
+  const resolvedSupplierId = resolveLocalSupplierId(supplierId);
+  const config = getTerminalConfig(db);
+  const termId = config.current_terminal_id || 'TERM-01';
+  const createdBatchIds: number[] = [];
 
   const grnId = db.transaction(() => {
     // 1. Create local GRN cache
@@ -5521,7 +6016,7 @@ ipcMain.handle('process-grn', async (_, { poId, supplierId, totalCost, items, in
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
     `).run(
       poId || null, 
-      supplierId || null, 
+      resolvedSupplierId || null, 
       invoiceNo || null, 
       totalCost, 
       totalCost, 
@@ -5530,7 +6025,7 @@ ipcMain.handle('process-grn', async (_, { poId, supplierId, totalCost, items, in
       grnStatus,
       JSON.stringify(items || [])
     )
-    const newGrnId = grnRes.lastInsertRowid
+    const newGrnId = Number(grnRes.lastInsertRowid);
 
     // 2. Insert items and update products if approved
     const updateProduct = db.prepare(`
@@ -5550,6 +6045,7 @@ ipcMain.handle('process-grn', async (_, { poId, supplierId, totalCost, items, in
       WHERE id = @variantId
     `)
 
+    const nowSriLanka = getSriLankaNowString();
     for (const item of items) {
       const qtyReceived = Number(item.qtyReceived) || 0
       const freeQty = Number(item.freeQty) || 0
@@ -5563,10 +6059,10 @@ ipcMain.handle('process-grn', async (_, { poId, supplierId, totalCost, items, in
 
       try {
         db.prepare(`
-          INSERT INTO grn_items (grn_id, product_id, variant_id, qty_received, free_qty, unit_cost, effective_cost, new_sale_price, new_wholesale_price, synced)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+          INSERT INTO grn_items (grn_id, product_id, variant_id, qty_received, free_qty, unit_cost, effective_cost, new_sale_price, new_wholesale_price, expiry_date, batch_no, synced)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
         `).run(
-          newGrnId, item.productId, item.variantId || null, qtyReceived, freeQty, rawCost, effectiveCost, item.newSalePrice, newWholesalePrice
+          newGrnId, item.productId, item.variantId || null, qtyReceived, freeQty, rawCost, effectiveCost, item.newSalePrice, newWholesalePrice, item.expiryDate || null, item.batchNo || null
         )
       } catch(e: any) {
         console.error('Failed to insert grn_item:', e?.message || e);
@@ -5588,6 +6084,23 @@ ipcMain.handle('process-grn', async (_, { poId, supplierId, totalCost, items, in
             db.prepare('UPDATE products SET stock = stock + ?, synced = 0 WHERE id = ?').run(totalQty, item.productId);
           } catch(e) {}
         } else {
+          // Record batch BEFORE incrementing products.stock so existing rack stock is preserved accurately
+          const newBIds = recordGrnBatchForItem({
+            productId: Number(item.productId),
+            variantId: null,
+            totalQty,
+            costToApply,
+            newSalePrice: Number(item.newSalePrice) || 0,
+            newWholesalePrice,
+            expiryDate: item.expiryDate || null,
+            batchNo: item.batchNo || null,
+            supplierId: resolvedSupplierId,
+            grnId: newGrnId,
+            termId,
+            nowSriLanka
+          });
+          createdBatchIds.push(...newBIds);
+
           updateProduct.run({
               totalQty,
               unitCost: costToApply,
@@ -5595,13 +6108,13 @@ ipcMain.handle('process-grn', async (_, { poId, supplierId, totalCost, items, in
               newWholesalePrice,
               productId: item.productId
           })
-          if (item.expiryDate) {
-            try { db.prepare('UPDATE products SET expiry_date = ? WHERE id = ?').run(item.expiryDate, item.productId) } catch(e){}
+          const earliestExp = getEarliestActiveBatchExpiry(Number(item.productId)) || item.expiryDate || null;
+          if (earliestExp) {
+            try { db.prepare('UPDATE products SET expiry_date = ? WHERE id = ?').run(earliestExp, item.productId) } catch(e){}
           }
         }
 
         const afterStock = db.prepare('SELECT stock FROM products WHERE id = ?').get(item.productId) as any
-        const nowSriLanka = getSriLankaNowString();
         db.prepare('INSERT INTO inventory_ledger (product_id, transaction_type, reference_id, qty_change, balance_after, unit_cost, notes, created_by, created_at, synced) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)').run(
           item.productId,
           'GRN',
@@ -5620,6 +6133,10 @@ ipcMain.handle('process-grn', async (_, { poId, supplierId, totalCost, items, in
     if (poId) {
       const targetPoStatus = isApproved ? 'RECEIVED' : 'PENDING_APPROVAL';
       db.prepare('UPDATE purchase_orders SET status = ?, total_amount = ?, total_cost = ?, synced = 0 WHERE id = ?').run(targetPoStatus, totalCost, totalCost, poId)
+    }
+
+    if (isApproved && resolvedSupplierId) {
+      recalculateSupplierBalance(resolvedSupplierId);
     }
 
     return newGrnId
@@ -5647,7 +6164,7 @@ ipcMain.handle('process-grn', async (_, { poId, supplierId, totalCost, items, in
       `, [
         grnRemoteId,
         poId ? `PO-${poId}` : null,
-        supplierId ? `SUP-${supplierId}` : null,
+        resolvedSupplierId ? `SUP-${resolvedSupplierId}` : null,
         Number(totalCost || 0),
         grnStatus,
         isApproved ? (approvedBy || 'Admin') : null,
@@ -5671,8 +6188,8 @@ ipcMain.handle('process-grn', async (_, { poId, supplierId, totalCost, items, in
         const newWholesalePrice = Number(item.newWholesalePrice) || 0;
 
         await pool.query(`
-          INSERT INTO novafreshmart_grn_items (grn_id, product_id, variant_id, qty_received, free_qty, unit_cost, effective_cost, new_sale_price, new_wholesale_price)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO novafreshmart_grn_items (grn_id, product_id, variant_id, qty_received, free_qty, unit_cost, effective_cost, new_sale_price, new_wholesale_price, expiry_date, batch_no)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `, [
           grnRemoteId,
           String(item.productId),
@@ -5682,7 +6199,9 @@ ipcMain.handle('process-grn', async (_, { poId, supplierId, totalCost, items, in
           rawCost,
           costToApply,
           newSalePrice,
-          newWholesalePrice
+          newWholesalePrice,
+          item.expiryDate || null,
+          item.batchNo || null
         ]).catch(() => {});
 
         // If approved, update stock in novafreshmart_products AND insert into novafreshmart_inventory_ledger
@@ -5695,6 +6214,7 @@ ipcMain.handle('process-grn', async (_, { poId, supplierId, totalCost, items, in
                 cost_price = CASE WHEN ? > 0 THEN ? ELSE cost_price END,
                 price = CASE WHEN ? > 0 THEN ? ELSE price END,
                 wholesale_price = CASE WHEN ? > 0 THEN ? ELSE wholesale_price END,
+                expiry_date = COALESCE(?, expiry_date),
                 updated_at = NOW()
             WHERE id = ? OR (barcode = ? AND barcode IS NOT NULL AND barcode != '')
           `, [
@@ -5702,6 +6222,7 @@ ipcMain.handle('process-grn', async (_, { poId, supplierId, totalCost, items, in
             costToApply, costToApply,
             newSalePrice, newSalePrice,
             newWholesalePrice, newWholesalePrice,
+            prod?.expiry_date || null,
             String(item.productId),
             prod?.barcode || ''
           ]).catch(() => {});
@@ -5727,6 +6248,11 @@ ipcMain.handle('process-grn', async (_, { poId, supplierId, totalCost, items, in
 
           try { db.prepare('UPDATE products SET synced = 1 WHERE id = ?').run(item.productId); } catch(_) {}
         }
+      }
+
+      // Push created batches immediately to MariaDB
+      for (const bid of createdBatchIds) {
+        await pushBatchRowToRemote(bid);
       }
 
       // 3. Update PO on MariaDB if linked
@@ -5763,6 +6289,10 @@ ipcMain.handle('process-grn', async (_, { poId, supplierId, totalCost, items, in
 ipcMain.handle('approve-grn', async (_, { grnId, approvedBy }: any = {}) => {
   try {
     let itemsToSync: any[] = [];
+    const createdBatchIds: number[] = [];
+    const config = getTerminalConfig(db);
+    const termId = config.current_terminal_id || 'TERM-01';
+
     const result = db.transaction(() => {
       const grn: any = db.prepare('SELECT * FROM grn WHERE id = ?').get(grnId);
       if (!grn) throw new Error(`GRN record #${grnId} not found`);
@@ -5785,6 +6315,7 @@ ipcMain.handle('approve-grn', async (_, { grnId, approvedBy }: any = {}) => {
       }
 
       itemsToSync = items;
+      const nowSriLanka = getSriLankaNowString();
 
       for (const item of items) {
         const qtyReceived = Number(item.qty_received) || 0;
@@ -5810,6 +6341,22 @@ ipcMain.handle('approve-grn', async (_, { grnId, approvedBy }: any = {}) => {
             db.prepare('UPDATE products SET stock = stock + ?, synced = 0 WHERE id = ?').run(totalQty, item.product_id);
           } catch(e) {}
         } else {
+          const newBIds = recordGrnBatchForItem({
+            productId: Number(item.product_id),
+            variantId: null,
+            totalQty,
+            costToApply,
+            newSalePrice: salePrice,
+            newWholesalePrice: wsPrice,
+            expiryDate: item.expiry_date || null,
+            batchNo: item.batch_no || null,
+            supplierId: grn.supplier_id || null,
+            grnId: Number(grnId),
+            termId,
+            nowSriLanka
+          });
+          createdBatchIds.push(...newBIds);
+
           db.prepare(`
             UPDATE products SET
               stock = stock + ?,
@@ -5819,10 +6366,13 @@ ipcMain.handle('approve-grn', async (_, { grnId, approvedBy }: any = {}) => {
               synced = 0
             WHERE id = ?
           `).run(totalQty, costToApply, costToApply, salePrice, salePrice, wsPrice, wsPrice, item.product_id);
+          const earliestExp = getEarliestActiveBatchExpiry(Number(item.product_id)) || item.expiry_date || null;
+          if (earliestExp) {
+            try { db.prepare('UPDATE products SET expiry_date = ? WHERE id = ?').run(earliestExp, item.product_id); } catch (_) {}
+          }
         }
 
         const afterStock: any = db.prepare('SELECT stock FROM products WHERE id = ?').get(item.product_id);
-        const nowSriLanka = getSriLankaNowString();
         db.prepare('INSERT INTO inventory_ledger (product_id, transaction_type, reference_id, qty_change, balance_after, unit_cost, notes, created_by, created_at, synced) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)').run(
           item.product_id, 'GRN', grn.po_id || grnId, totalQty, afterStock?.stock || 0, costToApply, `GRN-${grnId} Approved by ${approvedBy || 'Admin'}${freeQty > 0 ? ` (+${freeQty} Free Bonus)` : ''}`, approvedBy || 'Admin', nowSriLanka
         );
@@ -5831,6 +6381,9 @@ ipcMain.handle('approve-grn', async (_, { grnId, approvedBy }: any = {}) => {
       db.prepare('UPDATE grn SET status = "APPROVED", approved_by = ?, synced = 0 WHERE id = ?').run(approvedBy || 'Admin', grnId);
       if (grn.po_id) {
         db.prepare('UPDATE purchase_orders SET status = "RECEIVED", synced = 0 WHERE id = ?').run(grn.po_id);
+      }
+      if (grn.supplier_id) {
+        recalculateSupplierBalance(Number(grn.supplier_id));
       }
       return { success: true };
     })();
@@ -5849,9 +6402,9 @@ ipcMain.handle('approve-grn', async (_, { grnId, approvedBy }: any = {}) => {
           if (prod) {
             await pool.query(
               `UPDATE novafreshmart_products 
-               SET stock=?, cost_price=CASE WHEN ?>0 THEN ? ELSE cost_price END, price=CASE WHEN ?>0 THEN ? ELSE price END, wholesale_price=CASE WHEN ?>0 THEN ? ELSE wholesale_price END, updated_at=NOW() 
+               SET stock=?, cost_price=CASE WHEN ?>0 THEN ? ELSE cost_price END, price=CASE WHEN ?>0 THEN ? ELSE price END, wholesale_price=CASE WHEN ?>0 THEN ? ELSE wholesale_price END, expiry_date=COALESCE(?, expiry_date), updated_at=NOW() 
                WHERE id=? OR (barcode=? AND barcode IS NOT NULL AND barcode!='')`,
-              [prod.stock, prod.cost_price || 0, prod.cost_price || 0, prod.price || 0, prod.price || 0, prod.wholesale_price || 0, prod.wholesale_price || 0, String(prod.id), prod.barcode || '']
+              [prod.stock, prod.cost_price || 0, prod.cost_price || 0, prod.price || 0, prod.price || 0, prod.wholesale_price || 0, prod.wholesale_price || 0, prod.expiry_date || null, String(prod.id), prod.barcode || '']
             );
             db.prepare('UPDATE products SET synced = 1 WHERE id = ?').run(item.product_id);
 
@@ -5874,9 +6427,13 @@ ipcMain.handle('approve-grn', async (_, { grnId, approvedBy }: any = {}) => {
               nowSriLanka
             ]).catch((e: any) => console.warn('[approve-grn] ledger insert error:', e.message));
             try {
-              db.prepare('UPDATE inventory_ledger SET synced = 1 WHERE reference_id = ? AND product_id = ?').run(grn.po_id || grnId, item.product_id);
+              db.prepare('UPDATE inventory_ledger SET synced = 1 WHERE reference_id = ? AND product_id = ?').run(grnRow?.po_id || grnId, item.product_id);
             } catch (_) {}
           }
+        }
+
+        for (const bid of createdBatchIds) {
+          await pushBatchRowToRemote(bid);
         }
 
         // 2. Update GRN status on MariaDB
@@ -6126,9 +6683,15 @@ ipcMain.handle('add-promotion', (_, promo) => {
           WHERE session_id = ? OR shift_id = ?
         `).get(sess.id, resolvedShiftId);
 
+        const cashInVal = Number(stats?.cash_in || 0);
+        const cashOutVal = Number(stats?.cash_out || 0);
         db.prepare(`
-          UPDATE sessions SET cash_in = ?, cash_out = ?, synced = 0 WHERE id = ?
-        `).run(Number(stats?.cash_in || 0), Number(stats?.cash_out || 0), sess.id);
+          UPDATE sessions
+          SET cash_in = ?, cash_out = ?,
+              expected_cash = COALESCE(opening_cash, 0) + COALESCE(cash_sales, 0) + ? - ?,
+              synced = 0
+          WHERE id = ?
+        `).run(cashInVal, cashOutVal, cashInVal, cashOutVal, sess.id);
       }
 
       // Try immediate cloud push if online
@@ -6176,25 +6739,258 @@ ipcMain.handle('add-promotion', (_, promo) => {
       throw err;
     }
   })
-  
-  ipcMain.handle('get-supplier-payments', (_, supplier_id) => {
-    if (supplier_id) {
-      return db.prepare('SELECT sp.*, s.name as supplier_name FROM supplier_payments sp LEFT JOIN suppliers s ON sp.supplier_id = s.id WHERE sp.supplier_id = ? ORDER BY sp.created_at DESC').all(supplier_id);
+
+  // Helper: sync updated supplier balance to MariaDB
+  const syncSupplierBalanceToRemote = async (localSupplierId: number, balance: number) => {
+    try {
+      const isOnline = await checkRemoteConnection(1200);
+      if (!isOnline) return;
+      const supp: any = db.prepare('SELECT id, remote_id FROM suppliers WHERE id = ?').get(localSupplierId);
+      if (!supp) return;
+      const remoteSupId = supp.remote_id || `SUP-${supp.id}`;
+      const pool = getRemotePool();
+      await pool.query('UPDATE novafreshmart_suppliers SET current_balance = ? WHERE id = ?', [balance, remoteSupId]);
+      db.prepare('UPDATE suppliers SET synced = 1 WHERE id = ?').run(localSupplierId);
+    } catch (_) {}
+  };
+
+  // Helper: pull latest supplier payments from remote MariaDB when online
+  const pullRemoteSupplierPayments = async (resolvedSuppId: number | null) => {
+    try {
+      const isOnline = await checkRemoteConnection(1500);
+      if (!isOnline) return;
+      const pool = getRemotePool();
+      const remoteFilterId = resolvedSuppId ? (db.prepare('SELECT remote_id FROM suppliers WHERE id = ?').get(resolvedSuppId) as any)?.remote_id || `SUP-${resolvedSuppId}` : null;
+      const [remotePays]: any = remoteFilterId
+        ? await pool.query('SELECT * FROM novafreshmart_supplier_payments WHERE supplier_id = ? OR supplier_id = ? ORDER BY created_at DESC LIMIT 250', [remoteFilterId, String(resolvedSuppId)])
+        : await pool.query('SELECT * FROM novafreshmart_supplier_payments ORDER BY created_at DESC LIMIT 250');
+      if (Array.isArray(remotePays) && remotePays.length > 0) {
+        const findPay = db.prepare('SELECT id, synced FROM supplier_payments WHERE remote_id = ? LIMIT 1');
+        const insPay = db.prepare(`
+          INSERT INTO supplier_payments (supplier_id, grn_id, method, amount, reference_no, cheque_date, notes, status, created_by, created_at, synced, remote_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        `);
+        const updPay = db.prepare(`
+          UPDATE supplier_payments SET supplier_id = ?, method = ?, amount = ?, reference_no = ?, cheque_date = ?, notes = ?, status = ?, synced = 1
+          WHERE id = ? AND (synced = 1 OR synced IS NULL)
+        `);
+        db.transaction(() => {
+          for (const sp of remotePays) {
+            const locSup = resolvedSuppId || resolveLocalSupplierId(sp.supplier_id);
+            if (!locSup) continue;
+            const grnNum = sp.grn_id ? (normalizePrefixedId(sp.grn_id, 'GRN-') || null) : null;
+            const createdAtStr = sp.created_at ? String(sp.created_at).replace('T', ' ').slice(0, 19) : getSriLankaNowString();
+            const existing: any = findPay.get(sp.id);
+            if (existing) {
+              if (existing.synced !== 0) {
+                updPay.run(locSup, sp.method || 'CASH', Number(sp.amount || 0), sp.reference_no || null, sp.cheque_date || null, sp.notes || null, sp.status || 'CLEARED', existing.id);
+              }
+            } else {
+              insPay.run(locSup, grnNum, sp.method || 'CASH', Number(sp.amount || 0), sp.reference_no || null, sp.cheque_date || null, sp.notes || null, sp.status || 'CLEARED', sp.created_by || 'Admin', createdAtStr, sp.id);
+            }
+          }
+        })();
+      }
+    } catch (_) {}
+  };
+
+  ipcMain.handle('get-supplier-payments', async (_, supplier_id) => {
+    const resolvedSuppId = supplier_id ? resolveLocalSupplierId(supplier_id) : null;
+    await pullRemoteSupplierPayments(resolvedSuppId);
+
+    if (resolvedSuppId) {
+      return db.prepare(`
+        SELECT sp.*, s.name as supplier_name
+        FROM supplier_payments sp
+        LEFT JOIN suppliers s ON sp.supplier_id = s.id
+        WHERE sp.supplier_id = ?
+        ORDER BY sp.created_at DESC, sp.id DESC
+      `).all(resolvedSuppId);
     }
-    return db.prepare('SELECT sp.*, s.name as supplier_name FROM supplier_payments sp LEFT JOIN suppliers s ON sp.supplier_id = s.id ORDER BY sp.created_at DESC').all();
+    return db.prepare(`
+      SELECT sp.*, s.name as supplier_name
+      FROM supplier_payments sp
+      LEFT JOIN suppliers s ON sp.supplier_id = s.id
+      ORDER BY sp.created_at DESC, sp.id DESC
+    `).all();
   })
-  ipcMain.handle('add-supplier-payment', (_, { supplier_id, method, amount, reference_no, cheque_date }) => {
-    const status = method === 'CHEQUE' ? 'PENDING' : 'CLEARED';
-    return db.prepare('INSERT INTO supplier_payments (supplier_id, method, amount, reference_no, cheque_date, status) VALUES (?, ?, ?, ?, ?, ?)').run(supplier_id, method, amount, reference_no || null, cheque_date || null, status)
+
+  ipcMain.handle('add-supplier-payment', async (_, { supplier_id, method, amount, reference_no, cheque_date, grn_id, notes, created_by }) => {
+    const resolvedSuppId = resolveLocalSupplierId(supplier_id);
+    if (!resolvedSuppId) throw new Error('Invalid supplier');
+    const numAmount = Number(amount || 0);
+    if (!Number.isFinite(numAmount) || numAmount <= 0) throw new Error('Payment amount must be greater than zero');
+
+    const cleanMethod = String(method || 'CASH').toUpperCase();
+    const status = cleanMethod === 'CHEQUE' ? 'PENDING' : 'CLEARED';
+    const nowSriLanka = getSriLankaNowString();
+    const termRow: any = db.prepare("SELECT value FROM settings WHERE key = 'terminal_id'").get();
+    const terminalId = termRow?.value || 'TERM-01';
+    const grnNum = grn_id ? normalizePrefixedId(grn_id, 'GRN-') : null;
+
+    const info = db.prepare(`
+      INSERT INTO supplier_payments (supplier_id, grn_id, method, amount, reference_no, cheque_date, notes, status, created_by, created_at, synced)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+    `).run(
+      resolvedSuppId,
+      grnNum,
+      cleanMethod,
+      numAmount,
+      reference_no || null,
+      cheque_date || null,
+      notes || null,
+      status,
+      created_by || 'Admin',
+      nowSriLanka
+    );
+
+    const newPayId = Number(info.lastInsertRowid);
+    const payRemoteId = `SPAY-${terminalId}-${newPayId}`;
+    db.prepare('UPDATE supplier_payments SET remote_id = ? WHERE id = ?').run(payRemoteId, newPayId);
+
+    const updatedBalance = recalculateSupplierBalance(resolvedSuppId);
+
+    try {
+      const isOnline = await checkRemoteConnection(1500);
+      if (isOnline) {
+        const supp: any = db.prepare('SELECT remote_id FROM suppliers WHERE id = ?').get(resolvedSuppId);
+        const suppRemoteId = supp?.remote_id || `SUP-${resolvedSuppId}`;
+        const pool = getRemotePool();
+        await pool.query(`
+          INSERT INTO novafreshmart_supplier_payments (
+            id, supplier_id, grn_id, method, amount, reference_no, cheque_date, notes, status, created_by, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
+          ON DUPLICATE KEY UPDATE
+            status = VALUES(status),
+            amount = VALUES(amount),
+            reference_no = VALUES(reference_no),
+            cheque_date = VALUES(cheque_date),
+            notes = VALUES(notes),
+            updated_at = NOW()
+        `, [
+          payRemoteId,
+          suppRemoteId,
+          grnNum ? `GRN-${grnNum}` : null,
+          cleanMethod,
+          numAmount,
+          reference_no || null,
+          cheque_date || null,
+          notes || null,
+          status,
+          created_by || 'Admin',
+          nowSriLanka
+        ]);
+        await pool.query('UPDATE novafreshmart_suppliers SET current_balance = ? WHERE id = ?', [updatedBalance, suppRemoteId]);
+        db.prepare('UPDATE supplier_payments SET synced = 1 WHERE id = ?').run(newPayId);
+        db.prepare('UPDATE suppliers SET synced = 1 WHERE id = ?').run(resolvedSuppId);
+      }
+    } catch (e: any) {
+      console.warn('[add-supplier-payment] Remote sync deferred:', e.message);
+    }
+
+    BrowserWindow.getAllWindows().forEach(win => {
+      if (!win.isDestroyed()) win.webContents.send('sync-data-updated');
+    });
+
+    return { success: true, id: newPayId, remote_id: payRemoteId, current_balance: updatedBalance };
   })
-  ipcMain.handle('update-cheque-status', (_, { payment_id, status }) => {
-    return db.prepare('UPDATE supplier_payments SET status = ? WHERE id = ?').run(status, payment_id)
+
+  ipcMain.handle('update-cheque-status', async (_, { payment_id, status }) => {
+    const cleanStatus = String(status || 'CLEARED').toUpperCase();
+    const existing: any = db.prepare('SELECT * FROM supplier_payments WHERE id = ? OR remote_id = ?').get(payment_id, payment_id);
+    if (!existing) return { success: false, error: 'Payment not found' };
+
+    db.prepare('UPDATE supplier_payments SET status = ?, synced = 0 WHERE id = ?').run(cleanStatus, existing.id);
+    const updatedBalance = recalculateSupplierBalance(Number(existing.supplier_id));
+
+    try {
+      const isOnline = await checkRemoteConnection(1500);
+      if (isOnline) {
+        const pool = getRemotePool();
+        const remoteId = existing.remote_id;
+        if (remoteId) {
+          await pool.query('UPDATE novafreshmart_supplier_payments SET status = ?, updated_at = NOW() WHERE id = ?', [cleanStatus, remoteId]);
+          db.prepare('UPDATE supplier_payments SET synced = 1 WHERE id = ?').run(existing.id);
+        }
+        await syncSupplierBalanceToRemote(Number(existing.supplier_id), updatedBalance);
+      }
+    } catch (e: any) {
+      console.warn('[update-cheque-status] Remote sync deferred:', e.message);
+    }
+
+    BrowserWindow.getAllWindows().forEach(win => {
+      if (!win.isDestroyed()) win.webContents.send('sync-data-updated');
+    });
+
+    return { success: true, current_balance: updatedBalance };
   })
-  ipcMain.handle('get-supplier-ledger', (_, supplier_id) => {
-    const pos = db.prepare("SELECT id, created_at as date, 'PURCHASE_ORDER' as type, COALESCE(total_amount, total_cost, 0) as amount, status, supplier_invoice_no as ref FROM purchase_orders WHERE supplier_id = ? AND status != 'DRAFT'").all(supplier_id)
-    const payments = db.prepare("SELECT id, created_at as date, 'PAYMENT_' || method as type, amount, status, reference_no as ref FROM supplier_payments WHERE supplier_id = ?").all(supplier_id)
-    
-    const ledger = [...pos, ...payments].sort((a: any, b: any) => new Date(a.date).getTime() - new Date(b.date).getTime())
+
+  ipcMain.handle('delete-supplier-payment', async (_, paymentId) => {
+    const existing: any = db.prepare('SELECT * FROM supplier_payments WHERE id = ? OR remote_id = ?').get(paymentId, paymentId);
+    if (!existing) return { success: true };
+
+    db.prepare('DELETE FROM supplier_payments WHERE id = ?').run(existing.id);
+    const updatedBalance = recalculateSupplierBalance(Number(existing.supplier_id));
+
+    try {
+      const isOnline = await checkRemoteConnection(1500);
+      if (isOnline) {
+        const pool = getRemotePool();
+        const remoteId = existing.remote_id || String(existing.id);
+        await pool.query('DELETE FROM novafreshmart_supplier_payments WHERE id = ?', [remoteId]);
+        await pool.query('INSERT INTO novafreshmart_deleted_records (table_name, record_id) VALUES (?, ?)', ['supplier_payments', remoteId]).catch(() => {});
+        await syncSupplierBalanceToRemote(Number(existing.supplier_id), updatedBalance);
+      }
+    } catch (e: any) {
+      console.warn('[delete-supplier-payment] Remote sync deferred:', e.message);
+    }
+
+    BrowserWindow.getAllWindows().forEach(win => {
+      if (!win.isDestroyed()) win.webContents.send('sync-data-updated');
+    });
+
+    return { success: true, current_balance: updatedBalance };
+  })
+
+  ipcMain.handle('get-supplier-ledger', async (_, supplier_id) => {
+    const resolvedSuppId = resolveLocalSupplierId(supplier_id);
+    if (!resolvedSuppId) return [];
+
+    // Pull latest supplier payments from remote when online so ledger is up to date across terminals
+    await pullRemoteSupplierPayments(resolvedSuppId);
+
+    recalculateSupplierBalance(resolvedSuppId);
+
+    const pos = db.prepare(`
+      SELECT po.id, po.created_at as date, 'PURCHASE_ORDER' as type,
+             CASE
+               WHEN COALESCE(po.total_amount, po.total_cost, 0) > 0 THEN COALESCE(po.total_amount, po.total_cost, 0)
+               ELSE COALESCE((SELECT SUM(COALESCE(g.total_amount, g.total_cost, 0)) FROM grn g WHERE g.po_id = po.id AND g.status = 'APPROVED'), 0)
+             END as amount,
+             po.status, po.supplier_invoice_no as ref, NULL as cheque_date, NULL as notes
+      FROM purchase_orders po
+      WHERE po.supplier_id = ? AND po.status NOT IN ('DRAFT', 'REJECTED', 'CANCELLED')
+    `).all(resolvedSuppId);
+
+    const directGrns = db.prepare(`
+      SELECT g.id, COALESCE(g.received_date, g.created_at) as date, 'DIRECT_GRN' as type,
+             COALESCE(g.total_amount, g.total_cost, 0) as amount,
+             g.status, COALESCE(g.supplier_invoice_no, g.grn_number, 'GRN-' || g.id) as ref,
+             NULL as cheque_date, g.notes
+      FROM grn g
+      WHERE g.supplier_id = ? AND (g.po_id IS NULL OR g.po_id = 0) AND g.status = 'APPROVED'
+    `).all(resolvedSuppId);
+
+    const payments = db.prepare(`
+      SELECT id, created_at as date, 'PAYMENT_' || method as type, amount, status,
+             reference_no as ref, cheque_date, notes, method, created_by
+      FROM supplier_payments
+      WHERE supplier_id = ?
+    `).all(resolvedSuppId);
+
+    const ledger = [...pos, ...directGrns, ...payments].sort((a: any, b: any) =>
+      new Date(a.date || 0).getTime() - new Date(b.date || 0).getTime()
+    );
     return ledger;
   })
 
@@ -6315,9 +7111,15 @@ ipcMain.handle('add-promotion', (_, promo) => {
           WHERE session_id = ? OR (shift_id IS NOT NULL AND shift_id = ?)
         `).get(tx.session_id, tx.shift_id);
 
-        db.prepare('UPDATE sessions SET cash_in = ?, cash_out = ?, synced = 0 WHERE id = ?').run(
-          Number(stats?.cash_in || 0), Number(stats?.cash_out || 0), tx.session_id
-        );
+        const cashInVal = Number(stats?.cash_in || 0);
+        const cashOutVal = Number(stats?.cash_out || 0);
+        db.prepare(`
+          UPDATE sessions
+          SET cash_in = ?, cash_out = ?,
+              expected_cash = COALESCE(opening_cash, 0) + COALESCE(cash_sales, 0) + ? - ?,
+              synced = 0
+          WHERE id = ?
+        `).run(cashInVal, cashOutVal, cashInVal, cashOutVal, tx.session_id);
       }
 
       // Remote delete if online
