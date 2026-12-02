@@ -32,18 +32,25 @@ export default function SuppliersView({ suppliers, currentUser, loadSuppliers }:
     setLedger(data || [])
   }
 
-  const isAdmin = currentUser?.role?.toLowerCase() === 'admin';
+  const userRoleLower = (currentUser?.role || '').toLowerCase();
+  const isAdmin = userRoleLower === 'admin';
+  const canManageSuppliers = isAdmin || userRoleLower === 'manager' || userRoleLower === 'supervisor';
 
   const handleDeleteSupplier = async (id: number) => {
-    if (!isAdmin) {
-      alert('Security Restriction: Only System Administrators can delete records. Managers and other users are not authorized.');
+    if (!canManageSuppliers) {
+      alert('Security Restriction: Only Administrators, Managers, or Supervisors can delete suppliers.');
       return;
     }
-    if (!confirm('Are you sure you want to delete this supplier? Associated records might be affected.')) return;
-    // @ts-ignore
-    await window.db.invoke('delete-supplier', id);
-    if (loadSuppliers) loadSuppliers();
-    if (activeSupplier?.id === id) setActiveSupplier(null);
+    if (!confirm('Are you sure you want to delete this supplier? Associated records might be detached.')) return;
+    try {
+      // @ts-ignore
+      await window.db.invoke('delete-supplier', id);
+      if (loadSuppliers) await loadSuppliers();
+      if (activeSupplier?.id === id) setActiveSupplier(null);
+    } catch (err: any) {
+      console.error('Failed to delete supplier:', err);
+      alert('Failed to delete supplier: ' + (err?.message || String(err)));
+    }
   };
 
   const handleEditSupplier = (s: any) => {
@@ -153,9 +160,20 @@ export default function SuppliersView({ suppliers, currentUser, loadSuppliers }:
             <Plus size={18} className="mr-2" /> Add Supplier
           </button>
         ) : (
-          <button onClick={() => setActiveSupplier(null)} className="bg-gray-100 text-gray-600 px-5 py-2.5 rounded-full font-bold flex items-center hover:bg-gray-200 transition-colors">
-            Back to Directory
-          </button>
+          <div className="flex items-center gap-2">
+            {canManageSuppliers && (
+              <button
+                type="button"
+                onClick={() => handleDeleteSupplier(activeSupplier.id)}
+                className="bg-red-50 text-red-600 border border-red-200 px-4 py-2.5 rounded-full font-bold flex items-center hover:bg-red-100 transition-colors cursor-pointer"
+              >
+                <Trash2 size={16} className="mr-1.5" /> Delete Supplier
+              </button>
+            )}
+            <button onClick={() => setActiveSupplier(null)} className="bg-gray-100 text-gray-600 px-5 py-2.5 rounded-full font-bold flex items-center hover:bg-gray-200 transition-colors cursor-pointer">
+              Back to Directory
+            </button>
+          </div>
         )}
       </div>
 
@@ -201,15 +219,15 @@ export default function SuppliersView({ suppliers, currentUser, loadSuppliers }:
                     <Users size={24} />
                   </div>
                   <div className="flex items-center space-x-2">
-                    <div className="opacity-0 group-hover:opacity-100 flex items-center space-x-1" onClick={e => e.stopPropagation()}>
-                      {(currentUser?.role === 'Admin' || currentUser?.role === 'Manager') && (
-                        <button onClick={() => handleEditSupplier(s)} className="p-1.5 text-gray-400 hover:text-brand-primary bg-white rounded-md border border-gray-100 hover:border-brand-primary transition-all">
+                    <div className="opacity-80 group-hover:opacity-100 flex items-center space-x-1 transition-opacity" onClick={e => e.stopPropagation()}>
+                      {canManageSuppliers && (
+                        <button type="button" onClick={() => handleEditSupplier(s)} title="Edit Supplier" className="p-1.5 text-gray-400 hover:text-brand-primary bg-white rounded-md border border-gray-200 hover:border-brand-primary transition-all cursor-pointer">
                           <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>
                         </button>
                       )}
-                      {isAdmin && (
-                        <button onClick={() => handleDeleteSupplier(s.id)} title="Delete Supplier (Admin Only)" className="p-1.5 text-gray-400 hover:text-red-500 bg-white rounded-md border border-gray-100 hover:border-red-500 transition-all">
-                          <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
+                      {canManageSuppliers && (
+                        <button type="button" onClick={() => handleDeleteSupplier(s.id)} title="Delete Supplier" className="p-1.5 text-gray-400 hover:text-red-500 bg-white rounded-md border border-gray-200 hover:border-red-500 transition-all cursor-pointer">
+                          <Trash2 size={14} />
                         </button>
                       )}
                     </div>

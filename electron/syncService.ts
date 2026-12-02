@@ -133,6 +133,14 @@ export function initLocalSchema(db: Database.Database) {
       record_id TEXT NOT NULL,
       processed_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
+
+    CREATE TABLE IF NOT EXISTS pending_deleted_records (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      table_name TEXT NOT NULL,
+      record_id TEXT NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(table_name, record_id)
+    );
   `);
 
   // Safely add missing columns to existing tables
@@ -1214,11 +1222,28 @@ export async function pushUnsyncedData(db: Database.Database) {
     console.warn('[Sync] Could not push expenses to remote:', err);
   }
 
-  // 12. Push suppliers to remote MariaDB
+  // 12. Push suppliers (and any pending supplier deletions) to remote MariaDB
   try {
+    try {
+      const pendingDeletes: any[] = db.prepare("SELECT id, record_id FROM pending_deleted_records WHERE table_name = 'suppliers'").all();
+      for (const del of pendingDeletes) {
+        try {
+          await pool.query('DELETE FROM novafreshmart_suppliers WHERE id = ?', [del.record_id]);
+          await pool.query('INSERT INTO novafreshmart_deleted_records (table_name, record_id) VALUES (?, ?)', ['suppliers', del.record_id]).catch(() => {});
+          db.prepare('DELETE FROM pending_deleted_records WHERE id = ?').run(del.id);
+        } catch (_) {}
+      }
+    } catch (_) {}
+
     const localSuppliers: any[] = db.prepare('SELECT * FROM suppliers WHERE synced = 0 OR synced IS NULL').all();
     for (const s of localSuppliers) {
+      // Re-verify supplier wasn't concurrently deleted while sync was running
+      const stillLocal = db.prepare('SELECT id FROM suppliers WHERE id = ?').get(s.id);
+      if (!stillLocal) continue;
       const sRemoteId = s.remote_id || `SUP-${s.id}`;
+      const isPendingDelete = db.prepare("SELECT 1 FROM pending_deleted_records WHERE table_name = 'suppliers' AND record_id = ? LIMIT 1").get(sRemoteId);
+      if (isPendingDelete) continue;
+
       await pool.query(`
         INSERT INTO novafreshmart_suppliers (
           id, name, contact_person, phone, email, address, opening_balance, current_balance
@@ -1669,8 +1694,18 @@ export async function pullLatestData(db: Database.Database) {
             } catch (_) {}
           } else if (row.table_name === 'suppliers') {
             try {
-              const supId = isNaN(Number(String(row.record_id).replace(/^SUP-/, ''))) ? row.record_id : Number(String(row.record_id).replace(/^SUP-/, ''));
-              db.prepare('DELETE FROM suppliers WHERE id = ? OR remote_id = ?').run(supId, row.record_id);
+              const cleanSup = String(row.record_id).replace(/^SUP-/, '');
+              const supId = isNaN(Number(cleanSup)) ? -1 : Number(cleanSup);
+              const existingSup: any = db.prepare('SELECT id FROM suppliers WHERE id = ? OR remote_id = ? LIMIT 1').get(supId, row.record_id);
+              const localSupId = existingSup ? Number(existingSup.id) : supId;
+              if (localSupId > 0) {
+                db.prepare('DELETE FROM supplier_payments WHERE supplier_id = ?').run(localSupId);
+                db.prepare('UPDATE purchase_orders SET supplier_id = NULL WHERE supplier_id = ?').run(localSupId);
+                db.prepare('UPDATE grn SET supplier_id = NULL WHERE supplier_id = ?').run(localSupId);
+                db.prepare('UPDATE products SET supplier_id = NULL WHERE supplier_id = ?').run(localSupId);
+                try { db.prepare('UPDATE product_batches SET supplier_id = NULL WHERE supplier_id = ?').run(localSupId); } catch (_) {}
+              }
+              db.prepare('DELETE FROM suppliers WHERE id = ? OR remote_id = ?').run(localSupId, row.record_id);
             } catch (_) {}
           } else if (row.table_name === 'supplier_payments') {
             try {
@@ -2744,6 +2779,12 @@ export async function pullLatestData(db: Database.Database) {
   try {
     const [remoteSuppliers]: any = await pool.query('SELECT * FROM novafreshmart_suppliers');
     if (Array.isArray(remoteSuppliers) && remoteSuppliers.length > 0) {
+      const pendingSupDeletes = new Set<string>();
+      try {
+        const pendRows: any[] = db.prepare("SELECT record_id FROM pending_deleted_records WHERE table_name = 'suppliers'").all();
+        for (const r of pendRows) pendingSupDeletes.add(String(r.record_id));
+      } catch (_) {}
+
       const upsertSup = db.prepare(`
         INSERT INTO suppliers (id, name, contact, contact_person, phone, email, address, opening_balance, current_balance, synced, remote_id)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
@@ -2762,6 +2803,9 @@ export async function pullLatestData(db: Database.Database) {
       db.transaction(() => {
         for (const s of remoteSuppliers) {
           const supId = isNaN(Number(s.id.replace('SUP-', ''))) ? Math.abs(hashString(s.id)) : Number(s.id.replace('SUP-', ''));
+          if (pendingSupDeletes.has(String(s.id)) || pendingSupDeletes.has(`SUP-${supId}`)) {
+            continue;
+          }
           const contactVal = s.phone || s.contact_person || '';
           upsertSup.run(
             supId,

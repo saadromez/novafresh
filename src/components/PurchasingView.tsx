@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react'
-import { Package, Plus, X, Search, Check, Clock, AlertCircle, FileText, Eye, ShieldCheck, CheckCircle2, XCircle } from 'lucide-react'
+import { Package, Plus, X, Search, Check, Clock, AlertCircle, FileText, Eye, ShieldCheck, CheckCircle2, XCircle, Trash2 } from 'lucide-react'
 import SearchableSelect from './SearchableSelect'
 
 export default function PurchasingView({ suppliers, products, loadProducts, loadSuppliers, handleAddSupplier, newSupplier, setNewSupplier, currentUser, onDirectRestock }: any) {
@@ -15,6 +15,7 @@ export default function PurchasingView({ suppliers, products, loadProducts, load
   const [grnItemsList, setGrnItemsList] = useState<any[]>([])
   const [tab, setTab] = useState<'po'|'approvals'|'grn'>('po')
   const [grns, setGrns] = useState<any[]>([])
+  const [showQuickSuppliers, setShowQuickSuppliers] = useState(false)
 
   const [newPO, setNewPO] = useState({ supplier_id: '', expected_delivery_date: '' })
   const [poItems, setPoItems] = useState<{product_id: number, qty_ordered: number, unit_cost: number}[]>([])
@@ -112,6 +113,21 @@ export default function PurchasingView({ suppliers, products, loadProducts, load
     // @ts-ignore
     await window.db.invoke('delete-grn', id);
     loadGRNs();
+  };
+
+  const handleDeleteQuickSupplier = async (s: any) => {
+    if (!isAdmin) {
+      alert('Security Restriction: Only Administrators, Managers, or Supervisors can delete suppliers.');
+      return;
+    }
+    if (!confirm(`Delete supplier "${s.name}"? Associated PO/GRN links will be safely detached.`)) return;
+    try {
+      // @ts-ignore
+      await window.db.invoke('delete-supplier', s.id);
+      if (loadSuppliers) await loadSuppliers();
+    } catch (err: any) {
+      alert('Failed to delete supplier: ' + (err?.message || String(err)));
+    }
   };
 
   const handleCreatePO = async (e: React.FormEvent, submitForApproval: boolean = false) => {
@@ -394,7 +410,13 @@ export default function PurchasingView({ suppliers, products, loadProducts, load
       <div className="mb-5 shrink-0 bg-slate-50/80 p-3 rounded-2xl border border-slate-200/80">
         <div className="flex items-center justify-between mb-2">
           <h3 className="font-black text-slate-700 text-xs uppercase tracking-wider">Quick Supplier Registration</h3>
-          <span className="text-[11px] font-bold text-slate-400">{suppliers.length} active supplier(s)</span>
+          <button
+            type="button"
+            onClick={() => setShowQuickSuppliers(v => !v)}
+            className="text-[11px] font-bold text-emerald-700 hover:text-emerald-900 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-2.5 py-0.5 rounded-full transition-colors cursor-pointer"
+          >
+            {suppliers.length} active supplier(s) &bull; {showQuickSuppliers ? 'Hide List' : 'Manage / Delete'}
+          </button>
         </div>
         <form onSubmit={handleAddSupplier} className="flex gap-2">
           <input 
@@ -419,6 +441,26 @@ export default function PurchasingView({ suppliers, products, loadProducts, load
             Add Supplier
           </button>
         </form>
+        {showQuickSuppliers && suppliers.length > 0 && (
+          <div className="mt-2.5 pt-2.5 border-t border-slate-200/80 flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+            {suppliers.map((s: any) => (
+              <div key={s.id} className="flex items-center gap-1.5 bg-white border border-slate-200 rounded-lg px-2.5 py-1 text-xs shadow-2xs">
+                <span className="font-bold text-slate-800">{s.name}</span>
+                {s.contact && <span className="text-[10px] text-slate-400">({s.contact})</span>}
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteQuickSupplier(s)}
+                    title={`Delete ${s.name}`}
+                    className="ml-1 text-slate-400 hover:text-red-600 p-0.5 rounded hover:bg-red-50 transition-colors cursor-pointer"
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Navigation Tabs with Approval Count Badge */}

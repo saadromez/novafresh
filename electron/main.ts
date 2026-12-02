@@ -289,6 +289,18 @@ function ensureAllSchemaColumns(database: any) {
   addCol('suppliers', 'synced', 'INTEGER DEFAULT 0');
   addCol('suppliers', 'remote_id', 'TEXT');
 
+  try {
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS pending_deleted_records (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        table_name TEXT NOT NULL,
+        record_id TEXT NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(table_name, record_id)
+      );
+    `);
+  } catch (_) {}
+
   // 13. purchase_orders & items
   addCol('purchase_orders', 'version', 'INTEGER DEFAULT 1');
   addCol('purchase_orders', 'expected_delivery_date', 'DATETIME');
@@ -5239,12 +5251,33 @@ function recalculateSupplierBalance(supplierId: number): number {
 }
 
 ipcMain.handle('get-suppliers', async () => {
+  const pendingDeleteSet = new Set<string>();
+  try {
+    const pendRows: any[] = db.prepare("SELECT record_id FROM pending_deleted_records WHERE table_name = 'suppliers'").all();
+    for (const r of pendRows) pendingDeleteSet.add(String(r.record_id));
+  } catch (_) {}
+
   try {
     const isOnline = await checkRemoteConnection(1500);
     if (isOnline) {
       const pool = getRemotePool();
+      if (pendingDeleteSet.size > 0) {
+        for (const delId of pendingDeleteSet) {
+          try {
+            await pool.query('DELETE FROM novafreshmart_suppliers WHERE id = ?', [delId]);
+            await pool.query('INSERT INTO novafreshmart_deleted_records (table_name, record_id) VALUES (?, ?)', ['suppliers', delId]).catch(() => {});
+            db.prepare("DELETE FROM pending_deleted_records WHERE table_name = 'suppliers' AND record_id = ?").run(delId);
+          } catch (_) {}
+        }
+      }
       const [remoteSupps]: any = await pool.query('SELECT * FROM novafreshmart_suppliers ORDER BY name ASC');
-      if (Array.isArray(remoteSupps) && remoteSupps.length > 0) {
+      if (Array.isArray(remoteSupps)) {
+        const visibleRemote = remoteSupps.filter((rs: any) => {
+          const rid = String(rs.id);
+          const numId = normalizePrefixedId(rid, 'SUP-');
+          return !pendingDeleteSet.has(rid) && !pendingDeleteSet.has(`SUP-${numId}`);
+        });
+
         const insSupp = db.prepare(`
           INSERT INTO suppliers (id, name, contact, contact_person, phone, email, address, opening_balance, current_balance, synced, remote_id)
           VALUES (@id, @name, @contact, @contact_person, @phone, @email, @address, @opening_balance, @current_balance, 1, @remote_id)
@@ -5262,7 +5295,7 @@ ipcMain.handle('get-suppliers', async () => {
         `);
         try {
           db.transaction(() => {
-            for (const rs of remoteSupps) {
+            for (const rs of visibleRemote) {
               const numId = normalizePrefixedId(rs.id, 'SUP-');
               if (numId > 0) {
                 insSupp.run({
@@ -5282,7 +5315,7 @@ ipcMain.handle('get-suppliers', async () => {
           })();
         } catch (_) {}
 
-        return remoteSupps.map((s: any) => ({
+        const remoteMapped = visibleRemote.map((s: any) => ({
           id: normalizePrefixedId(s.id, 'SUP-'),
           remote_id: String(s.id),
           name: s.name,
@@ -5294,6 +5327,19 @@ ipcMain.handle('get-suppliers', async () => {
           opening_balance: Number(s.opening_balance || 0),
           current_balance: Number(s.current_balance || 0)
         }));
+
+        // Also include any locally created offline suppliers not yet pushed remotely
+        try {
+          const seenIds = new Set(remoteMapped.map((s: any) => Number(s.id)));
+          const localUnsynced: any[] = db.prepare('SELECT * FROM suppliers WHERE synced = 0 OR synced IS NULL ORDER BY name ASC').all();
+          for (const ls of localUnsynced) {
+            if (!seenIds.has(Number(ls.id))) {
+              remoteMapped.push(ls);
+            }
+          }
+        } catch (_) {}
+
+        return remoteMapped;
       }
     }
   } catch (err: any) {
@@ -5319,6 +5365,9 @@ ipcMain.handle('add-supplier', async (_, supplier: any = {}) => {
   `);
   const res = stmt.run(name, contact, contactPerson, phone, email, address, openingBalance, currentBalance);
   const suppRemoteId = `SUP-${res.lastInsertRowid}`;
+  try {
+    db.prepare("DELETE FROM pending_deleted_records WHERE table_name = 'suppliers' AND record_id = ?").run(suppRemoteId);
+  } catch (_) {}
 
   try {
     const isOnline = await checkRemoteConnection(2000);
@@ -5405,21 +5454,60 @@ ipcMain.handle('update-supplier', async (_, supplier: any = {}) => {
   return res;
 });
 
-ipcMain.handle('delete-supplier', async (_, id) => {
-  const supp = db.prepare('SELECT remote_id FROM suppliers WHERE id = ?').get(id) as any;
+ipcMain.handle('delete-supplier', async (_, rawId) => {
+  const rawStr = String(rawId ?? '').trim();
+  const parsedId = normalizePrefixedId(rawStr, 'SUP-');
+  const supp: any = db.prepare('SELECT id, remote_id FROM suppliers WHERE id = ? OR remote_id = ? OR remote_id = ? LIMIT 1')
+    .get(parsedId || rawId, rawStr, parsedId > 0 ? `SUP-${parsedId}` : rawStr);
+  const localId = supp ? Number(supp.id) : (parsedId > 0 ? parsedId : Number(rawId) || 0);
+
+  const remoteCandidates = Array.from(new Set([
+    supp?.remote_id ? String(supp.remote_id) : '',
+    localId > 0 ? `SUP-${localId}` : '',
+    rawStr.startsWith('SUP-') ? rawStr : ''
+  ].filter(Boolean)));
+
   const res = db.transaction(() => {
-    db.prepare('DELETE FROM supplier_payments WHERE supplier_id = ?').run(id);
-    db.prepare('UPDATE purchase_orders SET supplier_id = NULL WHERE supplier_id = ?').run(id);
-    db.prepare('UPDATE products SET supplier_id = NULL WHERE supplier_id = ?').run(id);
-    return db.prepare('DELETE FROM suppliers WHERE id = ?').run(id);
+    const idCandidates = Array.from(new Set([localId, Number(rawId)].filter(n => Number.isFinite(n) && n > 0)));
+    for (const lid of idCandidates) {
+      db.prepare('DELETE FROM supplier_payments WHERE supplier_id = ?').run(lid);
+      db.prepare('UPDATE purchase_orders SET supplier_id = NULL WHERE supplier_id = ?').run(lid);
+      db.prepare('UPDATE grn SET supplier_id = NULL WHERE supplier_id = ?').run(lid);
+      db.prepare('UPDATE products SET supplier_id = NULL WHERE supplier_id = ?').run(lid);
+      try { db.prepare('UPDATE product_batches SET supplier_id = NULL WHERE supplier_id = ?').run(lid); } catch (_) {}
+    }
+
+    for (const rId of remoteCandidates) {
+      try {
+        db.prepare('INSERT OR IGNORE INTO pending_deleted_records (table_name, record_id) VALUES (?, ?)').run('suppliers', rId);
+      } catch (_) {}
+    }
+
+    if (supp?.id) {
+      return db.prepare('DELETE FROM suppliers WHERE id = ?').run(supp.id);
+    }
+    return db.prepare('DELETE FROM suppliers WHERE id = ? OR remote_id = ?').run(localId || rawId, rawStr);
   })();
-  const remoteId = supp?.remote_id || `SUP-${id}`;
-  try {
-    const pool = getRemotePool();
-    await pool.query('DELETE FROM novafreshmart_suppliers WHERE id = ?', [remoteId]);
-    await pool.query('INSERT INTO novafreshmart_deleted_records (table_name, record_id) VALUES (?, ?)', ['suppliers', remoteId]);
-    await pool.query("INSERT INTO novafreshmart_settings (key_name, value_text, updated_at) VALUES ('catalog_last_updated', NOW(), NOW()) ON DUPLICATE KEY UPDATE value_text = NOW(), updated_at = NOW()").catch(() => {});
-  } catch (e) {}
+
+  if (remoteCandidates.length > 0) {
+    try {
+      const isOnline = await checkRemoteConnection(2000);
+      if (isOnline) {
+        const pool = getRemotePool();
+        for (const rId of remoteCandidates) {
+          await pool.query('DELETE FROM novafreshmart_suppliers WHERE id = ?', [rId]);
+          await pool.query('INSERT INTO novafreshmart_deleted_records (table_name, record_id) VALUES (?, ?)', ['suppliers', rId]).catch(() => {});
+          try {
+            db.prepare("DELETE FROM pending_deleted_records WHERE table_name = 'suppliers' AND record_id = ?").run(rId);
+          } catch (_) {}
+        }
+        await pool.query("INSERT INTO novafreshmart_settings (key_name, value_text, updated_at) VALUES ('catalog_last_updated', NOW(), NOW()) ON DUPLICATE KEY UPDATE value_text = NOW(), updated_at = NOW()").catch(() => {});
+      }
+    } catch (e: any) {
+      console.warn('[delete-supplier] Remote delete deferred to pending queue:', e?.message || e);
+    }
+  }
+
   broadcastCatalogUpdated();
   return res;
 });

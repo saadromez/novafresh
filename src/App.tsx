@@ -232,6 +232,8 @@ function App() {
     } else if (currentView === 'purchasing') {
       loadSuppliers()
       loadPOs()
+    } else if (currentView === 'suppliers') {
+      loadSuppliers()
     } else if (currentView === 'promotions') {
       loadProducts()
       loadPromotions()
