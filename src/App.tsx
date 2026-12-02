@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useState, useRef } from 'react'
 import TitleBar from './components/TitleBar'
 import UsersView from './components/UsersView'
 import StaffView from './components/StaffView'
@@ -40,6 +40,8 @@ function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(false)
   const [currentUser, setCurrentUser] = useState<any>(null)
   const [currentView, setCurrentView] = useState<string>('dashboard')
+  const currentViewRef = useRef<string>(currentView)
+  currentViewRef.current = currentView
   const [deviceMode, setDeviceMode] = useState<'pos' | 'server'>('pos')
   const [terminalConfig, setTerminalConfig] = useState<any>({})
   const [products, setProducts] = useState([])
@@ -120,15 +122,39 @@ function App() {
     window.addEventListener('navigate', handleNav);
     window.addEventListener('open-change-pin', handleOpenPin);
 
-    // Refresh all state when background sync finishes
+    // Coalesce rapid sync broadcasts and skip unnecessary off-screen table reloads during active POS billing
+    let syncTimer: any = null;
+    let prodTimer: any = null;
+
+    const productsUpdatedHandler = () => {
+      if (currentViewRef.current === 'pos') return; // POS component manages its own live catalog
+      if (prodTimer) clearTimeout(prodTimer);
+      prodTimer = setTimeout(() => {
+        loadProducts();
+      }, 300);
+    };
+
     const syncHandler = () => {
-      loadProducts();
-      loadInvoices();
-      loadPromotions();
-      loadCustomers();
-      loadSuppliers();
-      loadPOs();
-      loadSession();
+      if (syncTimer) clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => {
+        const view = currentViewRef.current;
+        loadSession();
+        if (view === 'pos') {
+          return; // Keep main thread idle for instant scanning & billing in POS view
+        }
+        if (view === 'products' || view === 'inventory_ledger' || view === 'expiry' || view === 'promotions' || view === 'dashboard') {
+          loadProducts();
+        }
+        if (view === 'dashboard' || view === 'reports' || view === 'day_sale' || view === 'cash_movements') {
+          loadInvoices();
+        }
+        if (view === 'promotions') loadPromotions();
+        if (view === 'customers') loadCustomers();
+        if (view === 'purchasing' || view === 'suppliers') {
+          loadSuppliers();
+          if (view === 'purchasing') loadPOs();
+        }
+      }, 450);
     };
     const onUpdateAvailable = (_: any, info: any) => {
       setUpdateBubble({
@@ -161,7 +187,7 @@ function App() {
       // @ts-ignore
       window.ipcRenderer.on('sync-data-updated', syncHandler);
       // @ts-ignore
-      window.ipcRenderer.on('products-updated', syncHandler);
+      window.ipcRenderer.on('products-updated', productsUpdatedHandler);
       // @ts-ignore
       window.ipcRenderer.on('update-available', onUpdateAvailable);
       // @ts-ignore
@@ -171,6 +197,8 @@ function App() {
     }
 
     return () => {
+      if (syncTimer) clearTimeout(syncTimer);
+      if (prodTimer) clearTimeout(prodTimer);
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('navigate', handleNav);
       window.removeEventListener('open-change-pin', handleOpenPin);
@@ -181,7 +209,7 @@ function App() {
         // @ts-ignore
         window.ipcRenderer.off('sync-data-updated', syncHandler);
         // @ts-ignore
-        window.ipcRenderer.off('products-updated', syncHandler);
+        window.ipcRenderer.off('products-updated', productsUpdatedHandler);
         // @ts-ignore
         window.ipcRenderer.off('update-available', onUpdateAvailable);
         // @ts-ignore
@@ -408,7 +436,7 @@ function App() {
   const loadInvoices = async () => {
     try {
       // @ts-ignore
-      const invs = await window.db.getInvoices();
+      const invs = await window.db.getInvoices({ limit: 400 });
       setInvoices(Array.isArray(invs) ? invs : []);
     } catch (_) {}
   }

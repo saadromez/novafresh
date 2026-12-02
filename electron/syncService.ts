@@ -607,6 +607,7 @@ export async function pushUnsyncedData(db: Database.Database) {
       SELECT * FROM sessions 
       WHERE (terminal_id = ? OR terminal_id IS NULL)
         AND (synced = 0 OR synced IS NULL OR UPPER(status) = 'OPEN')
+      ORDER BY id DESC
       LIMIT 20
     `).all(currentTermId);
 
@@ -655,9 +656,18 @@ export async function pushUnsyncedData(db: Database.Database) {
           WHERE id = ?
         `).run(totalSales, cashSales, cardSales, otherSales, cashIn, cashOut, expectedCash, sess.id);
       } catch (_) {}
+
+      // Re-read fresh status right before writing to remote DB so a concurrent close-session is never reverted back to 'open'
+      const freshRow: any = db.prepare('SELECT status, closed_at, actual_cash, closing_cash, notes, is_audited FROM sessions WHERE id = ?').get(sess.id);
+      const freshOpen = freshRow ? (freshRow.status || 'OPEN').toUpperCase() === 'OPEN' : isOpen;
+      const freshClosedAt = freshRow?.closed_at || sess.closed_at || null;
+      const freshActual = freshRow?.actual_cash ?? sess.actual_cash ?? null;
+      const freshClosing = freshRow?.closing_cash ?? sess.closing_cash ?? 0;
+      const freshNotes = freshRow?.notes ?? sess.notes ?? '';
+
       // Discrepancy is only calculated when actual count is explicitly performed (not on auto-closed / uncounted shifts)
-      const hasActualCount = sess.actual_cash != null && (Number(sess.actual_cash) > 0 || sess.is_audited || (sess.notes && sess.notes.includes('Audit')));
-      const discrepancy = isOpen || !hasActualCount ? 0 : Number((Number(sess.actual_cash || sess.closing_cash || 0)) - expectedCash);
+      const hasActualCount = freshActual != null && (Number(freshActual) > 0 || freshRow?.is_audited || (freshNotes && freshNotes.includes('Audit')));
+      const discrepancy = freshOpen || !hasActualCount ? 0 : Number((Number(freshActual || freshClosing || 0)) - expectedCash);
 
       await pool.query(`
         INSERT INTO novafreshmart_terminal_shifts (
@@ -688,10 +698,10 @@ export async function pushUnsyncedData(db: Database.Database) {
         sess.terminal_id || currentTermId,
         sess.username || 'Cashier',
         sess.opened_at || getSriLankaNowString(),
-        sess.closed_at || null,
+        freshClosedAt,
         Number(sess.opening_cash || 0),
         expectedCash,
-        Number(sess.closing_cash || sess.actual_cash || 0),
+        Number(freshClosing || freshActual || 0),
         cashSales,
         cardSales,
         otherSales,
@@ -700,11 +710,38 @@ export async function pushUnsyncedData(db: Database.Database) {
         cashIn,
         cashOut,
         discrepancy,
-        sess.notes || '',
-        isOpen ? 'open' : 'closed'
+        freshNotes,
+        freshOpen ? 'open' : 'closed'
       ]);
 
       db.prepare('UPDATE sessions SET synced = 1, remote_id = ?, cash_in = ?, cash_out = ?, discrepancy = ? WHERE id = ?').run(shiftId, cashIn, cashOut, discrepancy, sess.id);
+    }
+
+    // Authority safeguard: ensure remote MariaDB never keeps stale 'open' rows for this terminal
+    const localOpenRow: any = db.prepare(`
+      SELECT id, remote_id, branch_id, terminal_id
+      FROM sessions
+      WHERE (terminal_id = ? OR terminal_id IS NULL) AND UPPER(status) = 'OPEN'
+      ORDER BY id DESC LIMIT 1
+    `).get(currentTermId);
+    if (!localOpenRow) {
+      const latestClosed: any = db.prepare(`
+        SELECT closed_at FROM sessions
+        WHERE (terminal_id = ? OR terminal_id IS NULL) AND UPPER(status) = 'CLOSED'
+        ORDER BY id DESC LIMIT 1
+      `).get(currentTermId);
+      await pool.query(`
+        UPDATE novafreshmart_terminal_shifts
+        SET status = 'closed', closed_at = COALESCE(closed_at, ?)
+        WHERE terminal_id = ? AND LOWER(status) = 'open'
+      `, [latestClosed?.closed_at || getSriLankaNowString(), currentTermId]);
+    } else {
+      const activeRemoteId = localOpenRow.remote_id || `SH-${localOpenRow.branch_id || branchId}-${localOpenRow.terminal_id || currentTermId}-${localOpenRow.id}`;
+      await pool.query(`
+        UPDATE novafreshmart_terminal_shifts
+        SET status = 'closed', closed_at = COALESCE(closed_at, ?)
+        WHERE terminal_id = ? AND LOWER(status) = 'open' AND id != ?
+      `, [getSriLankaNowString(), currentTermId, activeRemoteId]);
     }
   } catch (sessErr) {
     console.warn('[Sync] Could not push sessions to remote:', sessErr);
@@ -2106,7 +2143,7 @@ export async function pullLatestData(db: Database.Database) {
       ORDER BY opened_at DESC LIMIT 50
     `);
     if (Array.isArray(remoteShifts) && remoteShifts.length > 0) {
-      const findShift = db.prepare('SELECT id, terminal_id, status FROM sessions WHERE remote_id = ? OR id = ? OR (terminal_id = ? AND remote_id IS NULL AND opened_at = ?)');
+      const findShift = db.prepare('SELECT id, terminal_id, status FROM sessions WHERE remote_id = ? OR (id = ? AND terminal_id = ?) OR (terminal_id = ? AND remote_id IS NULL AND opened_at = ?)');
       const insertShift = db.prepare(`
         INSERT INTO sessions (
           remote_id, branch_id, terminal_id, username, opened_at, closed_at,
@@ -2160,7 +2197,7 @@ export async function pullLatestData(db: Database.Database) {
           const openedAtStr = typeof s.opened_at === 'string' ? s.opened_at.replace('T', ' ').slice(0, 19) : (s.opened_at ? getSriLankaNowString(s.opened_at) : '');
           const closedAtStr = s.closed_at ? (typeof s.closed_at === 'string' ? s.closed_at.replace('T', ' ').slice(0, 19) : getSriLankaNowString(s.closed_at)) : null;
 
-          const existing: any = findShift.get(s.id, numId, s.terminal_id, openedAtStr);
+          const existing: any = findShift.get(s.id, numId, s.terminal_id, s.terminal_id, openedAtStr);
           if (existing) {
             try {
               db.prepare('UPDATE sessions SET remote_id = ? WHERE id = ? AND (remote_id IS NULL OR remote_id != ?)').run(s.id, existing.id, s.id);
@@ -3402,7 +3439,7 @@ export async function runFullSync(db: Database.Database, forcePull: boolean = fa
         }
       } catch (_) {}
     } else {
-      await checkAndSyncCatalogLive(db);
+      await checkAndSyncCatalogLive(db, true);
     }
 
     lastSyncTime = new Date().toLocaleTimeString();
@@ -3417,10 +3454,11 @@ export async function runFullSync(db: Database.Database, forcePull: boolean = fa
     try {
       BrowserWindow.getAllWindows().forEach(w => {
         if (!w.isDestroyed()) {
-          w.webContents.send('sync-completed', { success: true });
           w.webContents.send('sync-data-updated');
-          w.webContents.send('products-updated');
-          w.webContents.send('users-updated');
+          if (forcePull) {
+            w.webContents.send('products-updated');
+            w.webContents.send('users-updated');
+          }
         }
       });
     } catch (_) {}
@@ -3450,8 +3488,8 @@ let liveWatcherInterval: any = null;
 let lastKnownCatalogUpdate: string | null = null;
 let isLiveCatalogSyncing = false;
 
-export async function checkAndSyncCatalogLive(db: Database.Database) {
-  if (isLiveCatalogSyncing) return;
+export async function checkAndSyncCatalogLive(db: Database.Database, fromFullSync: boolean = false) {
+  if (isLiveCatalogSyncing || (!fromFullSync && isSyncing)) return;
   try {
     const isOnline = await checkRemoteConnection(1500);
     if (!isOnline) return;
@@ -3486,7 +3524,6 @@ export async function checkAndSyncCatalogLive(db: Database.Database) {
         if (!w.isDestroyed()) {
           w.webContents.send('products-updated');
           w.webContents.send('sync-data-updated');
-          w.webContents.send('sync-completed', { success: true });
         }
       });
       return;
@@ -3501,7 +3538,6 @@ export async function checkAndSyncCatalogLive(db: Database.Database) {
         if (!w.isDestroyed()) {
           w.webContents.send('products-updated');
           w.webContents.send('sync-data-updated');
-          w.webContents.send('sync-completed', { success: true });
         }
       });
     }
@@ -3516,18 +3552,18 @@ export function startAutoSync(db: Database.Database, intervalMs = 15000) {
   if (syncInterval) clearInterval(syncInterval);
   if (liveWatcherInterval) clearInterval(liveWatcherInterval);
 
-  // Initial run immediately in background
-  setTimeout(() => runFullSync(db), 100);
+  // Initial run shortly after boot (runFullSync's isSyncing mutex safely deduplicates)
+  setTimeout(() => runFullSync(db), 1500);
 
-  // Periodic master sync for sales, shifts, vouchers, etc. (every 15s)
+  // Periodic master sync for sales, shifts, vouchers, etc.
   syncInterval = setInterval(() => {
     runFullSync(db);
   }, intervalMs);
 
-  // High-frequency live catalog watcher (checks lightweight timestamp every 3 seconds)
+  // Live catalog watcher (checks lightweight timestamp every 5 seconds when idle)
   liveWatcherInterval = setInterval(() => {
     checkAndSyncCatalogLive(db);
-  }, 3000);
+  }, 5000);
 }
 
 // Branch and Terminal Management Functions

@@ -61,6 +61,32 @@ const parseSqliteUtc = (dStr: any): Date => {
   return isNaN(d.getTime()) ? new Date() : d;
 };
 
+const LiveHeaderClock = React.memo(() => {
+  const [liveClock, setLiveClock] = useState(() =>
+    new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  );
+  const [liveDate, setLiveDate] = useState(() =>
+    new Date().toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })
+  );
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const d = new Date();
+      setLiveClock(d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+      setLiveDate(d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  return (
+    <div className="hidden lg:flex items-center gap-2 px-3 py-1.5 rounded-xl border border-emerald-200 bg-white text-slate-700 text-xs shadow-xs">
+      <Clock size={13} className="text-emerald-600 animate-pulse" />
+      <span className="text-[11px] text-slate-500 font-medium">{liveDate}</span>
+      <span className="font-mono font-black text-slate-900 tracking-wider text-xs">{liveClock}</span>
+    </div>
+  );
+});
+
 export default function POS({ currentUser, onUserChange, onExitToBackoffice, onNavigate, onLogout }: any) {
   const [activeCashier, setActiveCashier] = useState<any>(currentUser || { username: 'Cashier', role: 'Cashier' });
   useEffect(() => {
@@ -285,18 +311,7 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
     return role === 'admin';
   }, [activeCashier, currentUser]);
 
-  // Live Running Clock in Header
-  const [liveClock, setLiveClock] = useState(() => new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
-  const [liveDate, setLiveDate] = useState(() => new Date().toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }));
-
-  useEffect(() => {
-    const timer = setInterval(() => {
-      const d = new Date();
-      setLiveClock(d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
-      setLiveDate(d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }));
-    }, 1000);
-    return () => clearInterval(timer);
-  }, []);
+  const [productRenderLimit, setProductRenderLimit] = useState(80);
 
   const handleRequestOpenDrawer = async () => {
     playBeep(2400, 0.1);
@@ -307,6 +322,8 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
   };
 
   const cart = useCartStore();
+  const cartItemsRef = useRef(cart.items);
+  cartItemsRef.current = cart.items;
   const searchInputRef = useRef<HTMLInputElement>(null);
   const scanBufferRef = useRef<string>('');
   const lastKeyTimeRef = useRef<number>(0);
@@ -349,42 +366,51 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
       loadSyncAndTerminal();
     }, 30000);
 
+    let syncTimer: any = null;
+    let catalogTimer: any = null;
+
     const handleSyncCompleted = () => {
-      loadSyncAndTerminal();
-      // @ts-ignore
-      if (window.db?.invoke) {
+      if (syncTimer) clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => {
+        loadSyncAndTerminal();
+      }, 450);
+    };
+
+    const handleProductsUpdated = () => {
+      if (catalogTimer) clearTimeout(catalogTimer);
+      catalogTimer = setTimeout(() => {
         // @ts-ignore
-        window.db.invoke('get-promotions-advanced').then((promoList: any) => {
-          if (Array.isArray(promoList)) setPromotions(promoList);
-        }).catch(() => {});
-      }
-      // @ts-ignore
-      if (window.db?.invoke) {
-        // @ts-ignore
-        window.db.invoke('get-products-advanced').then((p: any) => {
-          if (Array.isArray(p) && p.length > 0) setProducts(p);
-        }).catch(() => {
+        if (window.db?.invoke) {
           // @ts-ignore
-          if (window.db?.getProducts) {
+          window.db.invoke('get-promotions-advanced').then((promoList: any) => {
+            if (Array.isArray(promoList)) setPromotions(promoList);
+          }).catch(() => {});
+          // @ts-ignore
+          window.db.invoke('get-products-advanced').then((p: any) => {
+            if (Array.isArray(p) && p.length > 0) setProducts(p);
+          }).catch(() => {
             // @ts-ignore
-            window.db.getProducts().then((p: any) => {
-              if (Array.isArray(p) && p.length > 0) setProducts(p);
-            }).catch(() => {});
-          }
-        });
-      } else if (window.db?.getProducts) {
+            if (window.db?.getProducts) {
+              // @ts-ignore
+              window.db.getProducts().then((p: any) => {
+                if (Array.isArray(p) && p.length > 0) setProducts(p);
+              }).catch(() => {});
+            }
+          });
+        } else if (window.db?.getProducts) {
+          // @ts-ignore
+          window.db.getProducts().then((p: any) => {
+            if (Array.isArray(p) && p.length > 0) setProducts(p);
+          }).catch(() => {});
+        }
         // @ts-ignore
-        window.db.getProducts().then((p: any) => {
-          if (Array.isArray(p) && p.length > 0) setProducts(p);
-        }).catch(() => {});
-      }
-      // @ts-ignore
-      if (window.db?.getCategories) {
-        // @ts-ignore
-        window.db.getCategories().then((cats: any) => {
-          if (Array.isArray(cats) && cats.length > 0) setCategories(cats);
-        }).catch(() => {});
-      }
+        if (window.db?.getCategories) {
+          // @ts-ignore
+          window.db.getCategories().then((cats: any) => {
+            if (Array.isArray(cats) && cats.length > 0) setCategories(cats);
+          }).catch(() => {});
+        }
+      }, 350);
     };
 
     // @ts-ignore
@@ -392,22 +418,18 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
     // @ts-ignore
     window.ipcRenderer?.on('sync-data-updated', handleSyncCompleted);
     // @ts-ignore
-    window.ipcRenderer?.on('products-updated', handleSyncCompleted);
-
-    const handleWindowFocus = () => {
-      handleSyncCompleted();
-    };
-    window.addEventListener('focus', handleWindowFocus);
+    window.ipcRenderer?.on('products-updated', handleProductsUpdated);
 
     return () => {
       clearInterval(syncInterval);
-      window.removeEventListener('focus', handleWindowFocus);
+      if (syncTimer) clearTimeout(syncTimer);
+      if (catalogTimer) clearTimeout(catalogTimer);
       // @ts-ignore
       window.ipcRenderer?.off('sync-completed', handleSyncCompleted);
       // @ts-ignore
       window.ipcRenderer?.off('sync-data-updated', handleSyncCompleted);
       // @ts-ignore
-      window.ipcRenderer?.off('products-updated', handleSyncCompleted);
+      window.ipcRenderer?.off('products-updated', handleProductsUpdated);
     };
   }, []);
 
@@ -735,178 +757,204 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
     }
   };
 
-  // Keyboard shortcut listener
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      // 0. Sale Completed Receipt Modal: Enter prints and continues, Esc exits/skips
-      if (receiptDataRef.current) {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          executePrint(receiptDataRef.current);
-          setReceiptData(null);
-          return;
-        }
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          setReceiptData(null);
-          return;
-        }
-      }
-
-      if (isLocked) {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          handleUnlockWithPin();
-        }
+  // Keyboard shortcut listener (stable registration via ref to prevent listener churn on every cart change)
+  const keyDownHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  keyDownHandlerRef.current = (e: KeyboardEvent) => {
+    // 0. Sale Completed Receipt Modal: Enter prints and continues, Esc exits/skips
+    if (receiptDataRef.current) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        executePrint(receiptDataRef.current);
+        setReceiptData(null);
         return;
       }
-
-      // Universal Escape handler to close any active modal
       if (e.key === 'Escape') {
         e.preventDefault();
-        if (showLookupModal) { setShowLookupModal(false); return; }
-        if (quantityModalProduct || quantityModalCartItem) { 
-          setQuantityModalProduct(null); 
-          setQuantityModalCartItem(null); 
-          return; 
-        }
-        if (showCheckout) { setShowCheckout(false); return; }
-        if (showBillDiscountModal) { setShowBillDiscountModal(false); return; }
-        if (discountModalItem) { setDiscountModalItem(null); return; }
-        if (showPromotionsModal) { setShowPromotionsModal(false); return; }
-        if (showLoyaltyModal) { setShowLoyaltyModal(false); return; }
-        if (showCustomer) { setShowCustomer(false); return; }
-        if (showHeldBills) { setShowHeldBills(false); return; }
-        if (showCustomItemModal) { setShowCustomItemModal(false); return; }
-        if (showShortcutsHelp) { setShowShortcutsHelp(false); return; }
-        if (showVoucherModal) { setShowVoucherModal(false); return; }
-        if (showRefundModal) { setShowRefundModal(false); return; }
-        if (showInvoicesModal) { setShowInvoicesModal(false); return; }
-        if (showPriceOverrideModal) { setShowPriceOverrideModal(false); return; }
+        setReceiptData(null);
         return;
       }
+    }
 
-      // Global POS Shortcuts
-      if (e.key === 'F1' || (e.ctrlKey && e.key.toLowerCase() === 'k')) {
+    if (isLocked) {
+      if (e.key === 'Enter') {
         e.preventDefault();
-        setShowLookupModal(true);
-        setLookupQuery('');
-        setLookupSelectedIndex(0);
-      } else if (e.key === 'F2') {
-        e.preventDefault();
-        // F2: Edit Quantity of last cart item
-        if (cart.items.length > 0) {
-          const lastItem = cart.items[cart.items.length - 1];
-          setQuantityModalCartItem(lastItem);
-          setQuantityModalProduct(null);
-          setQuantityInputVal(String(lastItem.quantity));
-          setQuantityPriceOverride(String(lastItem.price));
-        } else {
-          setShowLookupModal(true);
-        }
-      } else if (e.key === 'F3') {
-        e.preventDefault();
-        // F3: Item-level discount on last cart item
-        if (cart.items.length > 0) {
-          const lastItem = cart.items[cart.items.length - 1];
-          setDiscountModalItem(lastItem);
-          setItemDiscountType(lastItem.discountType || 'percent');
-          setItemDiscountVal(lastItem.discountPercent ? String(lastItem.discountPercent) : (lastItem.discount ? String(lastItem.discount) : ''));
-        } else {
-          alert('Add an item to the cart first to apply item discount.');
-        }
-      } else if (e.key === 'F4') {
-        e.preventDefault();
-        // F4: Whole-cart Bill Discount
-        if (cart.items.length > 0) {
-          setShowBillDiscountModal(true);
-          setBillDiscountType(cart.billDiscount.type);
-          setBillDiscountVal(cart.billDiscount.value ? String(cart.billDiscount.value) : '');
-        } else {
-          alert('Add items to the cart first to apply bill discount.');
-        }
-      } else if (e.key === 'F5') {
-        e.preventDefault();
-        // F5: Promotions Engine
-        handleOpenPromotionsModal();
-      } else if (e.key === 'F6' && !e.shiftKey) {
-        e.preventDefault();
-        // F6: Customer & Loyalty Points
-        if (activeCustomer && (activeCustomer.points || 0) > 0) {
-          setShowLoyaltyModal(true);
-        } else {
-          setShowCustomer(true);
-        }
-      } else if (e.key === 'Insert' || (e.altKey && (e.key === 'c' || e.key === 'C')) || (e.shiftKey && e.key === 'F6')) {
-        // Insert / Alt+C / Shift+F6: Open Custom Item Modal
-        e.preventDefault();
-        setCustomItemForm({ name: '', quantity: 1, unit: 'pc', price: '', notes: '' });
-        setShowCustomItemModal(true);
-      } else if (e.key === 'F7') {
-        e.preventDefault();
-        // F7: Hold current bill
-        handleHoldBill(false);
-      } else if (e.key === 'F8') {
-        e.preventDefault();
-        // F8: Recall held bills
-        loadHeldBills();
-        setShowHeldBills(true);
-      } else if (e.key === 'F9' || e.code === 'Space') {
-        const activeTag = document.activeElement?.tagName;
-        if (e.code === 'Space' && (activeTag === 'INPUT' || activeTag === 'TEXTAREA')) {
-          return;
-        }
-        e.preventDefault();
-        // F9 / Space: Checkout Modal
-        if (cart.items.length === 0) {
-          alert('Cart is empty. Please add items first.');
-          return;
-        }
-        if (!activeSession) {
-          alert(`Cannot process bill: Cash register session is CLOSED for this terminal (${terminalConfig.current_terminal_name || terminalConfig.current_terminal_id}). Please open a session first!`);
-          setShowOpenSessionModal(true);
-          return;
-        }
-        setShowCheckout(true);
-      } else if (e.key === 'F10') {
-        e.preventDefault();
-        // F10: Fast Exact Cash Checkout
-        handleFastCashCheckout();
-      } else if (e.key === 'F11' || e.key === 'Delete') {
-        const activeTag = document.activeElement?.tagName;
-        if (e.key === 'Delete' && (activeTag === 'INPUT' || activeTag === 'TEXTAREA')) {
-          return;
-        }
-        e.preventDefault();
-        // F11: Clear Cart / Void
-        if (cart.items.length > 0 && confirm('Void / Clear all items from cart?')) {
-          cart.clearCart();
-        }
-      } else if (e.key === 'F12') {
-        e.preventDefault();
-        // F12: Shift Handover
-        handleOpenShiftHandover();
-      } else if (e.ctrlKey && e.key.toLowerCase() === 'l') {
-        e.preventDefault();
-        handleLockScreen();
-      } else if (e.ctrlKey && e.key.toLowerCase() === 'd') {
-        e.preventDefault();
-        handleRequestOpenDrawer();
-      } else if ((e.ctrlKey || e.metaKey) && (e.key === 'i' || e.key === 'I')) {
-        e.preventDefault();
-        setShowInvoicesModal(true);
+        handleUnlockWithPin();
       }
-    };
+      return;
+    }
 
+    // Universal Escape handler to close any active modal
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (showLookupModal) { setShowLookupModal(false); return; }
+      if (quantityModalProduct || quantityModalCartItem) { 
+        setQuantityModalProduct(null); 
+        setQuantityModalCartItem(null); 
+        return; 
+      }
+      if (showCheckout) { setShowCheckout(false); return; }
+      if (showBillDiscountModal) { setShowBillDiscountModal(false); return; }
+      if (discountModalItem) { setDiscountModalItem(null); return; }
+      if (showPromotionsModal) { setShowPromotionsModal(false); return; }
+      if (showLoyaltyModal) { setShowLoyaltyModal(false); return; }
+      if (showCustomer) { setShowCustomer(false); return; }
+      if (showHeldBills) { setShowHeldBills(false); return; }
+      if (showCustomItemModal) { setShowCustomItemModal(false); return; }
+      if (showShortcutsHelp) { setShowShortcutsHelp(false); return; }
+      if (showVoucherModal) { setShowVoucherModal(false); return; }
+      if (showRefundModal) { setShowRefundModal(false); return; }
+      if (showInvoicesModal) { setShowInvoicesModal(false); return; }
+      if (showPriceOverrideModal) { setShowPriceOverrideModal(false); return; }
+      return;
+    }
+
+    const currentCartItems = cartItemsRef.current;
+
+    // Global POS Shortcuts
+    if (e.key === 'F1' || (e.ctrlKey && e.key.toLowerCase() === 'k')) {
+      e.preventDefault();
+      setShowLookupModal(true);
+      setLookupQuery('');
+      setLookupSelectedIndex(0);
+    } else if (e.key === 'F2') {
+      e.preventDefault();
+      // F2: Edit Quantity of last cart item
+      if (currentCartItems.length > 0) {
+        const lastItem = currentCartItems[currentCartItems.length - 1];
+        setQuantityModalCartItem(lastItem);
+        setQuantityModalProduct(null);
+        setQuantityInputVal(String(lastItem.quantity));
+        setQuantityPriceOverride(String(lastItem.price));
+      } else {
+        setShowLookupModal(true);
+      }
+    } else if (e.key === 'F3') {
+      e.preventDefault();
+      // F3: Item-level discount on last cart item
+      if (currentCartItems.length > 0) {
+        const lastItem = currentCartItems[currentCartItems.length - 1];
+        setDiscountModalItem(lastItem);
+        setItemDiscountType(lastItem.discountType || 'percent');
+        setItemDiscountVal(lastItem.discountPercent ? String(lastItem.discountPercent) : (lastItem.discount ? String(lastItem.discount) : ''));
+      } else {
+        alert('Add an item to the cart first to apply item discount.');
+      }
+    } else if (e.key === 'F4') {
+      e.preventDefault();
+      // F4: Whole-cart Bill Discount
+      if (currentCartItems.length > 0) {
+        setShowBillDiscountModal(true);
+        setBillDiscountType(cart.billDiscount.type);
+        setBillDiscountVal(cart.billDiscount.value ? String(cart.billDiscount.value) : '');
+      } else {
+        alert('Add items to the cart first to apply bill discount.');
+      }
+    } else if (e.key === 'F5') {
+      e.preventDefault();
+      // F5: Promotions Engine
+      handleOpenPromotionsModal();
+    } else if (e.key === 'F6' && !e.shiftKey) {
+      e.preventDefault();
+      // F6: Customer & Loyalty Points
+      if (activeCustomer && (activeCustomer.points || 0) > 0) {
+        setShowLoyaltyModal(true);
+      } else {
+        setShowCustomer(true);
+      }
+    } else if (e.key === 'Insert' || (e.altKey && (e.key === 'c' || e.key === 'C')) || (e.shiftKey && e.key === 'F6')) {
+      // Insert / Alt+C / Shift+F6: Open Custom Item Modal
+      e.preventDefault();
+      setCustomItemForm({ name: '', quantity: 1, unit: 'pc', price: '', notes: '' });
+      setShowCustomItemModal(true);
+    } else if (e.key === 'F7') {
+      e.preventDefault();
+      // F7: Hold current bill
+      handleHoldBill(false);
+    } else if (e.key === 'F8') {
+      e.preventDefault();
+      // F8: Recall held bills
+      loadHeldBills();
+      setShowHeldBills(true);
+    } else if (e.key === 'F9' || e.code === 'Space') {
+      const activeTag = document.activeElement?.tagName;
+      if (e.code === 'Space' && (activeTag === 'INPUT' || activeTag === 'TEXTAREA')) {
+        return;
+      }
+      e.preventDefault();
+      // F9 / Space: Checkout Modal
+      if (currentCartItems.length === 0) {
+        alert('Cart is empty. Please add items first.');
+        return;
+      }
+      if (!activeSession) {
+        alert(`Cannot process bill: Cash register session is CLOSED for this terminal (${terminalConfig.current_terminal_name || terminalConfig.current_terminal_id}). Please open a session first!`);
+        setShowOpenSessionModal(true);
+        return;
+      }
+      setShowCheckout(true);
+    } else if (e.key === 'F10') {
+      e.preventDefault();
+      // F10: Fast Exact Cash Checkout
+      handleFastCashCheckout();
+    } else if (e.key === 'F11' || e.key === 'Delete') {
+      const activeTag = document.activeElement?.tagName;
+      if (e.key === 'Delete' && (activeTag === 'INPUT' || activeTag === 'TEXTAREA')) {
+        return;
+      }
+      e.preventDefault();
+      // F11: Clear Cart / Void
+      if (currentCartItems.length > 0 && confirm('Void / Clear all items from cart?')) {
+        cart.clearCart();
+      }
+    } else if (e.key === 'F12') {
+      e.preventDefault();
+      // F12: Shift Handover
+      handleOpenShiftHandover();
+    } else if (e.ctrlKey && e.key.toLowerCase() === 'l') {
+      e.preventDefault();
+      handleLockScreen();
+    } else if (e.ctrlKey && e.key.toLowerCase() === 'd') {
+      e.preventDefault();
+      handleRequestOpenDrawer();
+    } else if ((e.ctrlKey || e.metaKey) && (e.key === 'i' || e.key === 'I')) {
+      e.preventDefault();
+      setShowInvoicesModal(true);
+    }
+  };
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => keyDownHandlerRef.current(e);
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [
-    cart.items, settings, isLocked, lockPin, activeCashier,
-    showLookupModal, quantityModalProduct, quantityModalCartItem, showCheckout,
-    showBillDiscountModal, discountModalItem, showPromotionsModal, showLoyaltyModal,
-    showCustomer, showHeldBills, showCustomItemModal, showShortcutsHelp,
-    showVoucherModal, showRefundModal
-  ]);
+  }, []);
+
+  // Pre-indexed O(1) lookup maps for instant barcode/PLU/SKU scanning regardless of catalog size
+  const productLookupMaps = useMemo(() => {
+    const barcodeMap = new Map<string, any>();
+    const pluMap = new Map<string, any>();
+    const itemCodeMap = new Map<string, any>();
+    const skuMap = new Map<string, any>();
+    const idMap = new Map<string, any>();
+
+    for (const p of products) {
+      const pBc = (p.barcode || '').trim().toLowerCase();
+      if (pBc && !barcodeMap.has(pBc)) barcodeMap.set(pBc, p);
+
+      const pPlu = (p.plu || '').trim().toLowerCase();
+      if (pPlu && !pluMap.has(pPlu)) pluMap.set(pPlu, p);
+
+      const pItemCode = ((p as any).item_code || (p as any).code || '').trim().toLowerCase();
+      if (pItemCode && !itemCodeMap.has(pItemCode)) itemCodeMap.set(pItemCode, p);
+
+      const pSku = ((p as any).sku || '').trim().toLowerCase();
+      if (pSku && !skuMap.has(pSku)) skuMap.set(pSku, p);
+
+      const pId = String(p.id);
+      if (pId && !idMap.has(pId)) idMap.set(pId, p);
+    }
+
+    return { barcodeMap, pluMap, itemCodeMap, skuMap, idMap };
+  }, [products]);
 
   // Helper to match barcodes flexibly (handles scale codes '001', '1', PLU, item_code, SKU, EAN-13, and IDs)
   const findProductByBarcodeOrCode = (code: string) => {
@@ -914,27 +962,21 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
     const clean = code.trim().toLowerCase();
     const cleanNoLeading = clean.replace(/^0+/, '');
     const cleanPadded3 = cleanNoLeading.padStart(3, '0');
+    const { barcodeMap, pluMap, itemCodeMap, skuMap, idMap } = productLookupMaps;
 
-    return products.find(p => {
-      const pBc = (p.barcode || '').trim().toLowerCase();
-      const pPlu = (p.plu || '').trim().toLowerCase();
-      const pItemCode = ((p as any).item_code || (p as any).code || '').trim().toLowerCase();
-      const pSku = ((p as any).sku || '').trim().toLowerCase();
-      const pId = String(p.id);
-
-      return (
-        pBc === clean ||
-        pBc === cleanNoLeading ||
-        pBc === cleanPadded3 ||
-        pPlu === clean ||
-        pPlu === cleanNoLeading ||
-        pItemCode === clean ||
-        pItemCode === cleanNoLeading ||
-        pSku === clean ||
-        pSku === cleanNoLeading ||
-        pId === clean
-      );
-    });
+    return (
+      barcodeMap.get(clean) ||
+      barcodeMap.get(cleanNoLeading) ||
+      barcodeMap.get(cleanPadded3) ||
+      pluMap.get(clean) ||
+      pluMap.get(cleanNoLeading) ||
+      itemCodeMap.get(clean) ||
+      itemCodeMap.get(cleanNoLeading) ||
+      skuMap.get(clean) ||
+      skuMap.get(cleanNoLeading) ||
+      idMap.get(clean) ||
+      null
+    );
   };
 
   const handleSetPosViewMode = (mode: 'cards' | 'compact' | 'list') => {
@@ -1397,6 +1439,13 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
   // Automatic Promotion Engine Evaluator:
   // Dynamically matches qualified items in basket and applies promotion discounts
   useEffect(() => {
+    if (
+      activePromotions.length === 0 &&
+      !cart.activePromoTitle &&
+      !cart.items.some(i => i.isPromoDiscount)
+    ) {
+      return;
+    }
     cart.applyAutoPromotions(activePromotions);
   }, [cart.items, activePromotions]);
 
@@ -1857,9 +1906,20 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
     });
   }, [products, search, activeCategory]);
 
+  useEffect(() => {
+    setProductRenderLimit(80);
+  }, [search, activeCategory]);
+
+  const visibleProducts = useMemo(
+    () => filteredProducts.slice(0, productRenderLimit),
+    [filteredProducts, productRenderLimit]
+  );
+
   const cartTotal = appliedVoucher 
     ? Math.max(0, cart.getTotal() - (appliedVoucher.remainingValue || 0)) 
     : cart.getTotal();
+
+  const todayMidnightMs = new Date().setHours(0, 0, 0, 0);
 
   return (
     <div className="flex flex-col h-full w-full bg-[#F4F9F5] text-slate-800 font-sans select-none overflow-hidden">
@@ -1899,12 +1959,8 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
 
         {/* Center: Live Cloud Online Sync Status, Live Clock, & Register Session Status */}
         <div className="flex items-center gap-3">
-          {/* Live System Clock & Date */}
-          <div className="hidden lg:flex items-center gap-2 px-3 py-1.5 rounded-xl border border-emerald-200 bg-white text-slate-700 text-xs shadow-xs">
-            <Clock size={13} className="text-emerald-600 animate-pulse" />
-            <span className="text-[11px] text-slate-500 font-medium">{liveDate}</span>
-            <span className="font-mono font-black text-slate-900 tracking-wider text-xs">{liveClock}</span>
-          </div>
+          {/* Live System Clock & Date (Isolated component so 1s ticks do not re-render POS product grid/cart) */}
+          <LiveHeaderClock />
 
           {/* Terminal Register Session Status */}
           {activeSession ? (
@@ -2177,7 +2233,7 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
             ) : posViewMode === 'cards' ? (
               /* ── 1. STANDARD TOUCH CARDS ── */
               <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-2.5">
-                {filteredProducts.map(prod => {
+                {visibleProducts.map(prod => {
                   const hasWsPrice = hasRealWholesalePrice(prod);
                   const isWholesaleActive = pricingType === 'wholesale';
                   const activePrice = getActiveProductPrice(prod, pricingType);
@@ -2199,7 +2255,7 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
                     >
                       <div className="h-24 w-full bg-emerald-50/40 rounded-xl mb-1.5 flex items-center justify-center overflow-hidden relative border border-emerald-100/60">
                         {prod.image_data || prod.image_url ? (
-                          <img src={prod.image_data || prod.image_url} alt={prod.name} className="w-full h-full object-cover group-hover:scale-105 transition-transform" />
+                          <img src={prod.image_data || prod.image_url} alt={prod.name} loading="lazy" decoding="async" className="w-full h-full object-cover group-hover:scale-105 transition-transform" />
                         ) : (
                           <div className="text-emerald-700/40 group-hover:text-emerald-600 transition-colors">
                             {prod.is_scale_item ? <Scale size={32} /> : <Package size={32} />}
@@ -2272,7 +2328,7 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
             ) : posViewMode === 'compact' ? (
               /* ── 2. COMPACT / SMALLER CARDS ── */
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-2">
-                {filteredProducts.map(prod => {
+                {visibleProducts.map(prod => {
                   const hasWsPrice = hasRealWholesalePrice(prod);
                   const isWholesaleActive = pricingType === 'wholesale';
                   const activePrice = getActiveProductPrice(prod, pricingType);
@@ -2295,7 +2351,7 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
                       <div className="flex items-start gap-2">
                         <div className="w-8 h-8 rounded-lg bg-emerald-50/70 border border-emerald-100 flex items-center justify-center shrink-0 overflow-hidden">
                           {prod.image_data || prod.image_url ? (
-                            <img src={prod.image_data || prod.image_url} alt="" className="w-full h-full object-cover" />
+                            <img src={prod.image_data || prod.image_url} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover" />
                           ) : prod.is_scale_item ? (
                             <Scale size={15} className="text-emerald-700" />
                           ) : (
@@ -2363,7 +2419,7 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {filteredProducts.map(prod => {
+                    {visibleProducts.map(prod => {
                       const hasWsPrice = hasRealWholesalePrice(prod);
                       const isWholesaleActive = pricingType === 'wholesale';
                       const activePrice = getActiveProductPrice(prod, pricingType);
@@ -2433,6 +2489,27 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
                     })}
                   </tbody>
                 </table>
+              </div>
+            )}
+            {filteredProducts.length > visibleProducts.length && (
+              <div className="mt-3 mb-2 flex items-center justify-center gap-2 py-2.5 px-3 bg-white border border-emerald-200 rounded-xl shadow-2xs">
+                <span className="text-[11px] font-semibold text-slate-500">
+                  Showing {visibleProducts.length} of {filteredProducts.length} products
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setProductRenderLimit(prev => prev + 80)}
+                  className="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold rounded-lg transition-colors cursor-pointer"
+                >
+                  Load +80 More
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setProductRenderLimit(filteredProducts.length)}
+                  className="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[11px] font-bold rounded-lg transition-colors cursor-pointer"
+                >
+                  Show All
+                </button>
               </div>
             )}
           </div>
@@ -2573,8 +2650,7 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
                         )}
                         {item.expiry_date && (() => {
                           const expTime = new Date(item.expiry_date).getTime();
-                          const nowTime = new Date().setHours(0, 0, 0, 0);
-                          const daysLeft = Math.ceil((expTime - nowTime) / (1000 * 60 * 60 * 24));
+                          const daysLeft = Math.ceil((expTime - todayMidnightMs) / (1000 * 60 * 60 * 24));
                           if (daysLeft <= 0) {
                             return (
                               <span className="text-[9px] bg-red-100 text-red-800 font-black px-1.5 py-0.2 rounded border border-red-300 shrink-0">

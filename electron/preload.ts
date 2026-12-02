@@ -37,7 +37,7 @@ contextBridge.exposeInMainWorld('db', {
   createPO: (supplierId: number) => ipcRenderer.invoke('create-po', supplierId),
   getPromotions: () => ipcRenderer.invoke('get-promotions'),
   addPromotion: (promo: any) => ipcRenderer.invoke('add-promotion', promo),
-  getInvoices: () => ipcRenderer.invoke('get-invoices'),
+  getInvoices: (opts?: any) => ipcRenderer.invoke('get-invoices', opts),
   getVariants: (productId: number) => ipcRenderer.invoke('get-variants', productId),
   addVariant: (variant: any) => ipcRenderer.invoke('add-variant', variant),
   updateVariantStock: (data: any) => ipcRenderer.invoke('update-variant-stock', data),

@@ -1972,7 +1972,6 @@ ipcMain.handle('get-categories', async () => {
         if (!w.isDestroyed()) {
           w.webContents.send('products-updated');
           w.webContents.send('sync-data-updated');
-          w.webContents.send('sync-completed', { success: true });
         }
       });
     } catch (_) {}
@@ -2839,14 +2838,25 @@ ipcMain.handle('close-session', async (_, { sessionId, actualCash, expectedCash,
     const terminalId = config.current_terminal_id || 'TERM-01';
     const closedAt = getSriLankaNowString();
 
+    const targetSess: any = db.prepare(`
+      SELECT id, remote_id, terminal_id, branch_id
+      FROM sessions
+      WHERE id = ? OR (terminal_id = ? AND LOWER(status) = 'open')
+      ORDER BY id DESC LIMIT 1
+    `).get(sessionId, terminalId);
+
+    const targetTerm = targetSess?.terminal_id || terminalId;
+    const targetBranch = targetSess?.branch_id || branchId;
+    const targetRemoteId = targetSess?.remote_id || `SH-${targetBranch}-${targetTerm}-${targetSess?.id || sessionId}`;
+
     const stmt = db.prepare(`
       UPDATE sessions 
       SET status = 'CLOSED', closed_at = ?, actual_cash = ?, expected_cash = ?,
           total_sales = ?, cash_sales = ?, card_sales = ?, other_sales = ?,
           total_refunds = ?, cash_in = ?, cash_out = ?, discrepancy = ?, synced = 0
-      WHERE id = ? OR (terminal_id = ? AND (status = 'OPEN' OR status = 'open'))
+      WHERE id = ? OR (terminal_id = ? AND LOWER(status) = 'open')
     `);
-    const res = stmt.run(
+    stmt.run(
       closedAt,
       actual,
       expected,
@@ -2859,12 +2869,13 @@ ipcMain.handle('close-session', async (_, { sessionId, actualCash, expectedCash,
       Number(cashOut || 0),
       discrepancy,
       sessionId,
-      terminalId
+      targetTerm
     );
 
     // Immediately close this terminal's open shifts in remote MariaDB as well
+    let remoteUpdated = false;
     try {
-      const isOnline = await checkRemoteConnection();
+      const isOnline = await checkRemoteConnection(2500);
       if (isOnline) {
         const pool = getRemotePool();
         await pool.query(`
@@ -2872,21 +2883,33 @@ ipcMain.handle('close-session', async (_, { sessionId, actualCash, expectedCash,
           SET status = 'closed', closed_at = ?,
               closing_cash = ?, expected_cash = ?, cash_sales = ?,
               card_sales = ?, other_sales = ?, total_sales = ?,
-              cash_in = ?, cash_out = ?, discrepancy = ?
-          WHERE id = ? OR id = ? OR (terminal_id = ? AND (status = 'open' OR status = 'OPEN'))
+              cash_in = ?, cash_out = ?, discrepancy = ?,
+              synced_at = CURRENT_TIMESTAMP
+          WHERE id = ? OR id = ? OR id = ? OR (terminal_id = ? AND LOWER(status) = 'open')
         `, [
           closedAt,
           actual, expected, Number(cashSales || 0),
           Number(cardSales || 0), Number(otherSales || 0), Number(totalSales || 0),
           Number(cashIn || 0), Number(cashOut || 0), discrepancy,
-          sessionId, `SH-${branchId}-${terminalId}-${sessionId}`,
-          terminalId
+          String(sessionId), targetRemoteId, `SH-${targetBranch}-${targetTerm}-${sessionId}`,
+          targetTerm
         ]);
+        remoteUpdated = true;
       }
     } catch (err: any) {
       console.warn('[close-session] Could not update remote shift immediately:', err);
       recordAppError('close-session-remote', err?.message || String(err), err?.stack);
     }
+
+    if (remoteUpdated) {
+      try {
+        db.prepare('UPDATE sessions SET synced = 1, remote_id = COALESCE(remote_id, ?) WHERE id = ?').run(targetRemoteId, targetSess?.id || sessionId);
+      } catch (_) {}
+    }
+
+    BrowserWindow.getAllWindows().forEach(w => {
+      if (!w.isDestroyed()) w.webContents.send('sync-data-updated');
+    });
 
     setTimeout(() => runFullSync(db), 500);
     setTimeout(async () => {
@@ -7430,14 +7453,17 @@ ipcMain.handle('add-promotion', (_, promo) => {
     };
   })
 
-  ipcMain.handle('get-invoices', () => {
-    return db.prepare(`
+  ipcMain.handle('get-invoices', (_, opts?: { limit?: number }) => {
+    const limitVal = opts?.limit && Number(opts.limit) > 0 ? Math.min(5000, Math.floor(Number(opts.limit))) : 0;
+    const sql = `
       SELECT i.*, COALESCE(b.name, i.branch_id) as branch_name, COALESCE(t.name, i.terminal_id) as terminal_name 
       FROM invoices i
       LEFT JOIN branches b ON i.branch_id = b.id
       LEFT JOIN terminals t ON i.terminal_id = t.id
       ORDER BY i.created_at DESC
-    `).all();
+      ${limitVal > 0 ? `LIMIT ${limitVal}` : ''}
+    `;
+    return db.prepare(sql).all();
   })
 
 ipcMain.handle('get-variants', (_, productId) => {

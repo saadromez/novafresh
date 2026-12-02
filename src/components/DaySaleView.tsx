@@ -626,17 +626,13 @@ export default function DaySaleView({ session, invoices = [], loadSession, loadI
     };
 
     const statsToPrint = calculateSessionStats(sessionToClose, todaySales, transactions);
+    const closedId = activeSession.id;
 
     try {
-      await printDayEndReport(sessionToClose, todaySales, transactions, statsToPrint);
-    } catch (e) {
-      console.error('Print error', e);
-    }
-
-    try {
+      // Close in SQLite & MariaDB FIRST so printing/shutdown never leaves session open in Admin Backoffice
       // @ts-ignore
       await window.db.closeSession({
-        sessionId: activeSession.id,
+        sessionId: closedId,
         expectedCash: statsToPrint.expectedTill,
         actualCash: cashVal,
         totalSales: statsToPrint.netSales,
@@ -646,16 +642,23 @@ export default function DaySaleView({ session, invoices = [], loadSession, loadI
         cashIn: statsToPrint.cashIn,
         cashOut: statsToPrint.cashOut
       });
-      const closedId = activeSession.id;
-      setActiveSession(null);
-      setClosingCash('');
-      if (loadSession) await loadSession();
-      await refreshActiveSession();
-      loadOldSessions();
-      alert(`✓ Day Session #${closedId} closed successfully! You can now open a new session.`);
     } catch (err: any) {
       alert('Failed to close session: ' + (err.message || err));
+      return;
     }
+
+    try {
+      await printDayEndReport(sessionToClose, todaySales, transactions, statsToPrint);
+    } catch (e) {
+      console.error('Print error', e);
+    }
+
+    setActiveSession(null);
+    setClosingCash('');
+    if (loadSession) await loadSession();
+    await refreshActiveSession();
+    loadOldSessions();
+    alert(`✓ Day Session #${closedId} closed successfully! You can now open a new session.`);
   };
 
   const handleViewSession = async (s: any) => {
