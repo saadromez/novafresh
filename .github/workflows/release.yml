@@ -1,6 +1,7 @@
 name: Build & Publish Windows Release
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - 'v*'
