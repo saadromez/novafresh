@@ -4306,8 +4306,8 @@ ipcMain.handle('get-terminal-details', async (_, terminalId) => {
       SELECT 
         COUNT(*) as total_bills,
         COALESCE(SUM(total), 0) as gross_revenue,
-        COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' THEN total WHEN cash_paid != 0 THEN (cash_paid - COALESCE(change_returned, 0)) ELSE 0 END), 0) as cash_revenue,
-        COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' THEN total ELSE card_paid END), 0) as card_revenue
+        COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' AND COALESCE(card_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total WHEN cash_paid != 0 THEN CASE WHEN (COALESCE(cash_paid, 0) + COALESCE(card_paid, 0) + COALESCE(other_paid, 0)) > (total + 0.01) THEN (cash_paid - COALESCE(change_returned, 0)) ELSE cash_paid END ELSE 0 END), 0) as cash_revenue,
+        COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' AND COALESCE(cash_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total ELSE COALESCE(card_paid, 0) END), 0) as card_revenue
       FROM invoices 
       WHERE terminal_id = ?
     `).get(terminalId);
@@ -4322,9 +4322,9 @@ ipcMain.handle('get-terminal-details', async (_, terminalId) => {
         SELECT 
           COUNT(*) as cnt, 
           COALESCE(SUM(total), 0) as total_sum,
-          COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' THEN total WHEN cash_paid != 0 THEN (cash_paid - COALESCE(change_returned, 0)) ELSE 0 END), 0) as cash_sum,
-          COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' THEN total ELSE card_paid END), 0) as card_sum,
-          COALESCE(SUM(CASE WHEN UPPER(payment_method) NOT IN ('CASH', 'CARD') THEN total ELSE other_paid END), 0) as other_sum
+          COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' AND COALESCE(card_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total WHEN cash_paid != 0 THEN CASE WHEN (COALESCE(cash_paid, 0) + COALESCE(card_paid, 0) + COALESCE(other_paid, 0)) > (total + 0.01) THEN (cash_paid - COALESCE(change_returned, 0)) ELSE cash_paid END ELSE 0 END), 0) as cash_sum,
+          COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' AND COALESCE(cash_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total ELSE COALESCE(card_paid, 0) END), 0) as card_sum,
+          COALESCE(SUM(CASE WHEN UPPER(payment_method) NOT IN ('CASH', 'CARD') AND UPPER(payment_method) NOT LIKE 'SPLIT%' AND COALESCE(cash_paid, 0) = 0 AND COALESCE(card_paid, 0) = 0 THEN total ELSE COALESCE(other_paid, 0) END), 0) as other_sum
         FROM invoices 
         WHERE terminal_id = ? 
           AND (session_id = ? OR (session_id IS NULL AND created_at >= ? AND (created_at <= ? OR ? IS NULL)))
@@ -4605,12 +4605,12 @@ ipcMain.handle('get-cashier-shift-summary', (_, { sessionId, cashier, terminalId
         COUNT(*) as bills_count,
         COALESCE(SUM(total), 0) as total_sales,
         COALESCE(SUM(CASE 
-          WHEN UPPER(payment_method) = 'CASH' THEN total
-          WHEN cash_paid > 0 THEN MAX(0, cash_paid - change_returned)
+          WHEN UPPER(payment_method) = 'CASH' AND COALESCE(card_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total
+          WHEN cash_paid != 0 THEN CASE WHEN (COALESCE(cash_paid, 0) + COALESCE(card_paid, 0) + COALESCE(other_paid, 0)) > (total + 0.01) THEN MAX(0, cash_paid - COALESCE(change_returned, 0)) ELSE cash_paid END
           ELSE 0 
         END), 0) as cash_sales,
-        COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' THEN total ELSE card_paid END), 0) as card_sales,
-        COALESCE(SUM(CASE WHEN UPPER(payment_method) NOT IN ('CASH', 'CARD') THEN total ELSE other_paid END), 0) as other_sales,
+        COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' AND COALESCE(cash_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total ELSE COALESCE(card_paid, 0) END), 0) as card_sales,
+        COALESCE(SUM(CASE WHEN UPPER(payment_method) NOT IN ('CASH', 'CARD') AND UPPER(payment_method) NOT LIKE 'SPLIT%' AND COALESCE(cash_paid, 0) = 0 AND COALESCE(card_paid, 0) = 0 THEN total ELSE COALESCE(other_paid, 0) END), 0) as other_sales,
         COALESCE(SUM(CASE WHEN total < 0 OR sale_type = 'REFUND' THEN ABS(total) ELSE 0 END), 0) as total_refunds,
         COALESCE(SUM(CASE WHEN (total < 0 OR sale_type = 'REFUND') AND UPPER(payment_method) = 'CASH' THEN ABS(total) ELSE 0 END), 0) as cash_refunds
       FROM invoices 
@@ -5395,15 +5395,15 @@ function recalculateSupplierBalance(supplierId: number): number {
     const poRow: any = db.prepare(`
       SELECT COALESCE(SUM(
         CASE
-          WHEN COALESCE(po.total_amount, po.total_cost, 0) > 0 THEN COALESCE(po.total_amount, po.total_cost, 0)
-          ELSE COALESCE((SELECT SUM(COALESCE(g.total_amount, g.total_cost, 0)) FROM grn g WHERE g.po_id = po.id AND g.status = 'APPROVED'), 0)
+          WHEN COALESCE(NULLIF(po.total_amount, 0), po.total_cost, 0) > 0 THEN COALESCE(NULLIF(po.total_amount, 0), po.total_cost, 0)
+          ELSE COALESCE((SELECT SUM(COALESCE(NULLIF(g.total_amount, 0), g.total_cost, 0)) FROM grn g WHERE g.po_id = po.id AND g.status = 'APPROVED'), 0)
         END
       ), 0) as total
       FROM purchase_orders po
       WHERE po.supplier_id = ? AND po.status NOT IN ('DRAFT', 'REJECTED', 'CANCELLED')
     `).get(supplierId);
     const directGrnRow: any = db.prepare(`
-      SELECT COALESCE(SUM(COALESCE(total_amount, total_cost, 0)), 0) as total
+      SELECT COALESCE(SUM(COALESCE(NULLIF(total_amount, 0), total_cost, 0)), 0) as total
       FROM grn
       WHERE supplier_id = ? AND (po_id IS NULL OR po_id = 0) AND status = 'APPROVED'
     `).get(supplierId);
@@ -6043,7 +6043,7 @@ ipcMain.handle('get-grns', async () => {
   }
 
   try {
-    return db.prepare('SELECT g.*, COALESCE(g.total_amount, g.total_cost, 0) as display_total, s.name as supplier_name FROM grn g LEFT JOIN suppliers s ON g.supplier_id = s.id ORDER BY g.id DESC').all();
+    return db.prepare('SELECT g.*, COALESCE(NULLIF(g.total_amount, 0), g.total_cost, 0) as display_total, s.name as supplier_name FROM grn g LEFT JOIN suppliers s ON g.supplier_id = s.id ORDER BY g.id DESC').all();
   } catch(e) {
     return db.prepare('SELECT g.*, 0 as display_total FROM grn g ORDER BY g.id DESC').all();
   }
@@ -7246,8 +7246,8 @@ ipcMain.handle('add-promotion', (_, promo) => {
     const pos = db.prepare(`
       SELECT po.id, po.created_at as date, 'PURCHASE_ORDER' as type,
              CASE
-               WHEN COALESCE(po.total_amount, po.total_cost, 0) > 0 THEN COALESCE(po.total_amount, po.total_cost, 0)
-               ELSE COALESCE((SELECT SUM(COALESCE(g.total_amount, g.total_cost, 0)) FROM grn g WHERE g.po_id = po.id AND g.status = 'APPROVED'), 0)
+               WHEN COALESCE(NULLIF(po.total_amount, 0), po.total_cost, 0) > 0 THEN COALESCE(NULLIF(po.total_amount, 0), po.total_cost, 0)
+               ELSE COALESCE((SELECT SUM(COALESCE(NULLIF(g.total_amount, 0), g.total_cost, 0)) FROM grn g WHERE g.po_id = po.id AND g.status = 'APPROVED'), 0)
              END as amount,
              po.status, po.supplier_invoice_no as ref, NULL as cheque_date, NULL as notes
       FROM purchase_orders po
@@ -7256,7 +7256,7 @@ ipcMain.handle('add-promotion', (_, promo) => {
 
     const directGrns = db.prepare(`
       SELECT g.id, COALESCE(g.received_date, g.received_at, g.created_at) as date, 'DIRECT_GRN' as type,
-             COALESCE(g.total_amount, g.total_cost, 0) as amount,
+             COALESCE(NULLIF(g.total_amount, 0), g.total_cost, 0) as amount,
              g.status, COALESCE(g.supplier_invoice_no, g.grn_number, g.grn_no, 'GRN-' || g.id) as ref,
              NULL as cheque_date, g.notes
       FROM grn g

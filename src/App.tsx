@@ -509,9 +509,27 @@ function App() {
 
   const handleCloseSessionWithCash = async (actualCash: number) => {
     const sessionInvoices = invoices.filter((i: any) => i.session_id === session.id);
-    const cashSales = sessionInvoices.filter((i: any) => (i.payment_method || '').toUpperCase() === 'CASH').reduce((sum: number, i: any) => sum + Number(i.total || 0), 0);
-    const cardSales = sessionInvoices.filter((i: any) => (i.payment_method || '').toUpperCase() === 'CARD').reduce((sum: number, i: any) => sum + Number(i.total || 0), 0);
-    const otherSales = sessionInvoices.filter((i: any) => !['CASH','CARD'].includes((i.payment_method || '').toUpperCase())).reduce((sum: number, i: any) => sum + Number(i.total || 0), 0);
+    let cashSales = 0, cardSales = 0, otherSales = 0;
+    sessionInvoices.forEach((i: any) => {
+      const pm = (i.payment_method || '').toUpperCase();
+      const tot = Number(i.total || 0);
+      const cp = Number(i.cash_paid || 0);
+      const cdp = Number(i.card_paid || 0);
+      const op = Number(i.other_paid || 0);
+      const chg = Number(i.change_returned || 0);
+      const hasMulti = [cp > 0, cdp > 0, op > 0].filter(Boolean).length > 1 || pm.startsWith('SPLIT');
+      if (hasMulti) {
+        cashSales += cp > 0 ? Math.max(0, (cp + cdp + op) > (tot + 0.01) ? (cp - chg) : cp) : 0;
+        cardSales += cdp;
+        otherSales += op;
+      } else if (pm === 'CASH') {
+        cashSales += tot;
+      } else if (pm === 'CARD') {
+        cardSales += (cdp > 0 ? cdp : tot);
+      } else {
+        otherSales += (op > 0 ? op : tot);
+      }
+    });
     const totalSales = cashSales + cardSales + otherSales;
     let cashIn = 0, cashOut = 0;
     try {

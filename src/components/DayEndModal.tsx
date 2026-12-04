@@ -22,20 +22,27 @@ export default function DayEndModal({ session, invoices, products, onClose, onEn
 
   let netCashSales = 0;
   let cardSales = 0;
+  let otherSales = 0;
   sessionInvoices.forEach((i: any) => {
     const pm = (i.payment_method || '').toUpperCase();
     const tot = Number(i.total || 0);
     const cashPaid = Number(i.cash_paid || 0);
     const changeRet = Number(i.change_returned || 0);
     const cardPaid = Number(i.card_paid || 0);
+    const otherPaid = Number(i.other_paid || 0);
+    const hasMulti = [cashPaid > 0, cardPaid > 0, otherPaid > 0].filter(Boolean).length > 1 || pm.startsWith('SPLIT');
 
-    if (pm === 'CASH') {
+    if (pm === 'CASH' && !hasMulti) {
       netCashSales += tot;
     } else if (cashPaid > 0) {
-      netCashSales += Math.max(0, cashPaid - changeRet);
+      const overpaid = (cashPaid + cardPaid + otherPaid) > (tot + 0.01);
+      netCashSales += Math.max(0, overpaid ? (cashPaid - changeRet) : cashPaid);
     }
-    if (pm === 'CARD' || cardPaid > 0) {
+    if (cardPaid > 0 || (pm === 'CARD' && !hasMulti)) {
       cardSales += (cardPaid > 0 ? cardPaid : tot);
+    }
+    if (otherPaid > 0 || (pm !== 'CASH' && pm !== 'CARD' && !hasMulti)) {
+      otherSales += (otherPaid > 0 ? otherPaid : tot);
     }
   });
 
@@ -45,7 +52,7 @@ export default function DayEndModal({ session, invoices, products, onClose, onEn
   const expectedCash = (Number(session.opening_cash || 0) + netCashSales + cashIn) - cashOut;
   const diff = actualCash - expectedCash;
 
-  const totalRevenue = netCashSales + cardSales;
+  const totalRevenue = netCashSales + cardSales + otherSales;
 
   const productBreakdown = useMemo(() => {
     const breakdown: Record<string, { qty: number, total: number }> = {};
