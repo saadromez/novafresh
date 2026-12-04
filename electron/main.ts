@@ -181,7 +181,12 @@ function ensureAllSchemaColumns(database: any) {
   addCol('sessions', 'cash_in', 'REAL DEFAULT 0');
   addCol('sessions', 'cash_out', 'REAL DEFAULT 0');
   addCol('sessions', 'discrepancy', 'REAL DEFAULT 0');
+  addCol('sessions', 'actual_cash', 'REAL DEFAULT 0');
+  addCol('sessions', 'closing_cash', 'REAL DEFAULT 0');
+  addCol('sessions', 'notes', 'TEXT');
+  addCol('sessions', 'is_audited', 'INTEGER DEFAULT 0');
   addCol('sessions', 'synced', 'INTEGER DEFAULT 0');
+  addCol('sessions', 'remote_id', 'TEXT');
 
   // Processed database reset events (prevents re-executing or resurrecting wiped data)
   try {
@@ -3006,8 +3011,39 @@ ipcMain.handle('open-session', async (_, payload) => {
 
   const stmt = db.prepare("INSERT INTO sessions (opening_cash, branch_id, terminal_id, username, status, synced, opened_at) VALUES (?, ?, ?, ?, 'OPEN', 0, ?)");
   const res = stmt.run(Number(openingCash || 0), branchId, terminalId, username || 'Cashier', nowStr);
+  const newSessionId = res.lastInsertRowid;
+  const shiftRemoteId = `SH-${branchId}-${terminalId}-${newSessionId}`;
+
+  try {
+    const isOnline = await checkRemoteConnection(2000);
+    if (isOnline) {
+      const pool = getRemotePool();
+      await pool.query(`
+        INSERT INTO novafreshmart_terminal_shifts (
+          id, branch_id, terminal_id, username, opened_at,
+          opening_cash, expected_cash, closing_cash,
+          cash_sales, card_sales, other_sales, total_sales,
+          total_refunds, cash_in, cash_out, discrepancy, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'open')
+        ON DUPLICATE KEY UPDATE
+          status = 'open',
+          closed_at = NULL,
+          synced_at = CURRENT_TIMESTAMP
+      `, [
+        shiftRemoteId,
+        branchId,
+        terminalId,
+        username || 'Cashier',
+        nowStr,
+        Number(openingCash || 0),
+        Number(openingCash || 0)
+      ]);
+      db.prepare('UPDATE sessions SET synced = 1, remote_id = ? WHERE id = ?').run(shiftRemoteId, newSessionId);
+    }
+  } catch (_) {}
+
   setTimeout(() => runFullSync(db), 500);
-  return { success: true, id: res.lastInsertRowid };
+  return { success: true, id: newSessionId };
 });
 
 ipcMain.handle('close-session', async (_, { sessionId, actualCash, expectedCash, totalSales, cashSales, cardSales, otherSales, totalRefunds, cashIn, cashOut }: any = {}) => {
@@ -3021,7 +3057,7 @@ ipcMain.handle('close-session', async (_, { sessionId, actualCash, expectedCash,
     const closedAt = getSriLankaNowString();
 
     const targetSess: any = db.prepare(`
-      SELECT id, remote_id, terminal_id, branch_id
+      SELECT *
       FROM sessions
       WHERE id = ? OR (terminal_id = ? AND LOWER(status) = 'open')
       ORDER BY id DESC LIMIT 1
@@ -3077,6 +3113,41 @@ ipcMain.handle('close-session', async (_, { sessionId, actualCash, expectedCash,
           targetTerm
         ]);
         if (updRes && Number(updRes.affectedRows || 0) > 0) {
+          remoteUpdated = true;
+        } else {
+          await pool.query(`
+            INSERT INTO novafreshmart_terminal_shifts (
+              id, branch_id, terminal_id, username, opened_at, closed_at,
+              opening_cash, expected_cash, closing_cash,
+              cash_sales, card_sales, other_sales, total_sales,
+              total_refunds, cash_in, cash_out, discrepancy, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'closed')
+            ON DUPLICATE KEY UPDATE
+              status = 'closed', closed_at = VALUES(closed_at),
+              closing_cash = VALUES(closing_cash), expected_cash = VALUES(expected_cash),
+              cash_sales = VALUES(cash_sales), card_sales = VALUES(card_sales),
+              other_sales = VALUES(other_sales), total_sales = VALUES(total_sales),
+              cash_in = VALUES(cash_in), cash_out = VALUES(cash_out),
+              discrepancy = VALUES(discrepancy), synced_at = CURRENT_TIMESTAMP
+          `, [
+            targetRemoteId,
+            targetBranch,
+            targetTerm,
+            targetSess?.username || 'Cashier',
+            targetSess?.opened_at || closedAt,
+            closedAt,
+            Number(targetSess?.opening_cash || 0),
+            expected,
+            actual,
+            Number(cashSales || 0),
+            Number(cardSales || 0),
+            Number(otherSales || 0),
+            Number(totalSales || 0),
+            Number(totalRefunds || 0),
+            Number(cashIn || 0),
+            Number(cashOut || 0),
+            discrepancy
+          ]);
           remoteUpdated = true;
         }
       }

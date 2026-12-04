@@ -232,6 +232,9 @@ export function initLocalSchema(db: Database.Database) {
   addColumnSafely('sessions', 'cash_out REAL DEFAULT 0');
   addColumnSafely('sessions', 'discrepancy REAL DEFAULT 0');
   addColumnSafely('sessions', 'actual_cash REAL DEFAULT 0');
+  addColumnSafely('sessions', 'closing_cash REAL DEFAULT 0');
+  addColumnSafely('sessions', 'notes TEXT');
+  addColumnSafely('sessions', 'is_audited INTEGER DEFAULT 0');
   addColumnSafely('sessions', 'synced INTEGER DEFAULT 0');
   addColumnSafely('sessions', 'remote_id TEXT');
   addColumnSafely('invoices', 'remote_id TEXT');
@@ -635,13 +638,53 @@ export async function pushUnsyncedData(db: Database.Database) {
   // 2. Sync sessions / shifts (push local terminal's sessions, never duplicate remote IDs)
   try {
     const currentTermId = terminalId || config.current_terminal_id || 'TERM-01';
-    const sessionsToPush: any[] = db.prepare(`
+    let devModeCheckVal = '';
+    try {
+      const tcCheck: any = db.prepare("SELECT value FROM terminal_config WHERE key = 'device_mode'").get();
+      devModeCheckVal = tcCheck?.value || '';
+    } catch (_) {}
+    if (!devModeCheckVal) {
+      try {
+        const sCheck: any = db.prepare("SELECT value FROM settings WHERE key = 'device_mode'").get();
+        devModeCheckVal = sCheck?.value || '';
+      } catch (_) {}
+    }
+    const isServerModePush = String(devModeCheckVal).toLowerCase() === 'server';
+
+    const recentRemoteIds = new Set<string>();
+    if (!isServerModePush) {
+      try {
+        const [remIdRows]: any = await pool.query(
+          'SELECT id FROM novafreshmart_terminal_shifts WHERE terminal_id = ? AND opened_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)',
+          [currentTermId]
+        );
+        if (Array.isArray(remIdRows)) {
+          for (const rr of remIdRows) {
+            if (rr?.id) recentRemoteIds.add(String(rr.id));
+          }
+        }
+      } catch (_) {}
+    }
+
+    const cutoff7d = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const recentLocalSessions: any[] = db.prepare(`
       SELECT * FROM sessions 
       WHERE (terminal_id = ? OR terminal_id IS NULL)
-        AND (synced = 0 OR synced IS NULL OR UPPER(status) = 'OPEN')
       ORDER BY id DESC
       LIMIT 20
     `).all(currentTermId);
+
+    const sessionsToPush = recentLocalSessions.filter((sess: any) => {
+      const shiftId = sess.remote_id || `SH-${sess.branch_id || branchId}-${sess.terminal_id || currentTermId}-${sess.id}`;
+      const isUnsynced = sess.synced === 0 || sess.synced === null;
+      const isOpen = (sess.status || '').toUpperCase() === 'OPEN';
+      if (isServerModePush) {
+        return isUnsynced;
+      }
+      const isRecent = String(sess.opened_at || '') >= cutoff7d;
+      const missingRemotely = isRecent && !recentRemoteIds.has(shiftId);
+      return isUnsynced || isOpen || missingRemotely;
+    });
 
     for (const sess of sessionsToPush) {
       const shiftId = sess.remote_id || `SH-${sess.branch_id || branchId}-${sess.terminal_id || currentTermId}-${sess.id}`;
@@ -690,7 +733,7 @@ export async function pushUnsyncedData(db: Database.Database) {
       } catch (_) {}
 
       // Re-read fresh status right before writing to remote DB so a concurrent close-session is never reverted back to 'open'
-      const freshRow: any = db.prepare('SELECT status, closed_at, actual_cash, closing_cash, notes, is_audited FROM sessions WHERE id = ?').get(sess.id);
+      const freshRow: any = db.prepare('SELECT * FROM sessions WHERE id = ?').get(sess.id);
       const freshOpen = freshRow ? (freshRow.status || 'OPEN').toUpperCase() === 'OPEN' : isOpen;
       const freshClosedAt = freshRow?.closed_at || sess.closed_at || null;
       const freshActual = freshRow?.actual_cash ?? sess.actual_cash ?? null;
