@@ -751,36 +751,48 @@ export async function pushUnsyncedData(db: Database.Database) {
 
     // Authority safeguard: only POS terminal devices that have local session history for currentTermId
     // should clean up stale remote 'open' rows (never allow Backoffice/server laptops or fresh PCs sharing TERM-01 to close another terminal's live shift).
-    const devModeRow: any = db.prepare("SELECT value FROM settings WHERE key = 'device_mode'").get();
-    const isBackofficeServerMode = String(devModeRow?.value || '').toLowerCase() === 'server';
+    let devModeVal = '';
+    try {
+      const tcRow: any = db.prepare("SELECT value FROM terminal_config WHERE key = 'device_mode'").get();
+      devModeVal = tcRow?.value || '';
+    } catch (_) {}
+    if (!devModeVal) {
+      try {
+        const sRow: any = db.prepare("SELECT value FROM settings WHERE key = 'device_mode'").get();
+        devModeVal = sRow?.value || '';
+      } catch (_) {}
+    }
+    const isBackofficeServerMode = String(devModeVal).toLowerCase() === 'server';
     if (!isBackofficeServerMode) {
       const localOpenRow: any = db.prepare(`
-        SELECT id, remote_id, branch_id, terminal_id
+        SELECT id, remote_id, branch_id, terminal_id, opened_at
         FROM sessions
         WHERE (terminal_id = ? OR terminal_id IS NULL) AND UPPER(status) = 'OPEN'
         ORDER BY id DESC LIMIT 1
       `).get(currentTermId);
       if (!localOpenRow) {
         const latestClosed: any = db.prepare(`
-          SELECT id, remote_id, closed_at FROM sessions
+          SELECT id, remote_id, branch_id, terminal_id, closed_at FROM sessions
           WHERE (terminal_id = ? OR terminal_id IS NULL) AND UPPER(status) = 'CLOSED' AND closed_at IS NOT NULL
           ORDER BY id DESC LIMIT 1
         `).get(currentTermId);
         if (latestClosed?.closed_at) {
-          const closedRemoteId = latestClosed.remote_id || `SH-${branchId}-${currentTermId}-${latestClosed.id}`;
+          const closedRemoteId = latestClosed.remote_id || `SH-${latestClosed.branch_id || branchId}-${latestClosed.terminal_id || currentTermId}-${latestClosed.id}`;
           await pool.query(`
             UPDATE novafreshmart_terminal_shifts
             SET status = 'closed', closed_at = COALESCE(closed_at, ?)
-            WHERE terminal_id = ? AND LOWER(status) = 'open' AND (id = ? OR opened_at <= ?)
-          `, [latestClosed.closed_at, currentTermId, closedRemoteId, latestClosed.closed_at]);
+            WHERE terminal_id = ? AND LOWER(status) = 'open' AND id = ?
+          `, [latestClosed.closed_at, currentTermId, closedRemoteId]);
         }
       } else {
         const activeRemoteId = localOpenRow.remote_id || `SH-${localOpenRow.branch_id || branchId}-${localOpenRow.terminal_id || currentTermId}-${localOpenRow.id}`;
-        await pool.query(`
-          UPDATE novafreshmart_terminal_shifts
-          SET status = 'closed', closed_at = COALESCE(closed_at, ?)
-          WHERE terminal_id = ? AND LOWER(status) = 'open' AND id != ?
-        `, [getSriLankaNowString(), currentTermId, activeRemoteId]);
+        if (localOpenRow.opened_at) {
+          await pool.query(`
+            UPDATE novafreshmart_terminal_shifts
+            SET status = 'closed', closed_at = COALESCE(closed_at, ?)
+            WHERE terminal_id = ? AND LOWER(status) = 'open' AND id != ? AND opened_at < ?
+          `, [getSriLankaNowString(), currentTermId, activeRemoteId, localOpenRow.opened_at]);
+        }
       }
     }
   } catch (sessErr) {
@@ -2229,8 +2241,18 @@ export async function pullLatestData(db: Database.Database) {
       `);
 
       const seenOpenTerminal = new Set<string>();
-      const devModePullRow: any = db.prepare("SELECT value FROM settings WHERE key = 'device_mode'").get();
-      const isBackofficePullServer = String(devModePullRow?.value || '').toLowerCase() === 'server';
+      let devModePullVal = '';
+      try {
+        const tcPullRow: any = db.prepare("SELECT value FROM terminal_config WHERE key = 'device_mode'").get();
+        devModePullVal = tcPullRow?.value || '';
+      } catch (_) {}
+      if (!devModePullVal) {
+        try {
+          const sPullRow: any = db.prepare("SELECT value FROM settings WHERE key = 'device_mode'").get();
+          devModePullVal = sPullRow?.value || '';
+        } catch (_) {}
+      }
+      const isBackofficePullServer = String(devModePullVal).toLowerCase() === 'server';
 
       db.transaction(() => {
         for (const s of remoteShifts) {
@@ -2266,10 +2288,11 @@ export async function pullLatestData(db: Database.Database) {
             try {
               db.prepare('UPDATE sessions SET remote_id = ? WHERE id = ? AND (remote_id IS NULL OR remote_id != ?)').run(s.id, existing.id, s.id);
             } catch (_) {}
-            if (s.terminal_id === config.current_terminal_id && (existing.status || '').toUpperCase() === 'OPEN') {
-              if (s.closed_at || (s.status || '').toLowerCase() === 'closed') {
-                // Remote shift was officially closed, so close it locally as well
-              } else {
+            if (!isBackofficePullServer && s.terminal_id === config.current_terminal_id) {
+              if ((existing.status || '').toUpperCase() === 'OPEN' && !s.closed_at && (s.status || '').toLowerCase() !== 'closed' && (existing.synced === 0 || Number(existing.total_sales || 0) > Number(s.total_sales || 0))) {
+                continue;
+              }
+              if ((existing.status || '').toUpperCase() === 'CLOSED' && existing.synced === 0) {
                 continue;
               }
             }
@@ -3910,7 +3933,7 @@ export async function getBackofficeOverview(db: Database.Database) {
         ORDER BY id DESC LIMIT 1
       `).get(config.current_terminal_id);
       if (localActiveSession) {
-        const existingIdx = shifts.findIndex((s: any) => s.terminal_id === config.current_terminal_id && (s.status === 'open' || !s.closed_at));
+        const existingIdx = shifts.findIndex((s: any) => s.terminal_id === config.current_terminal_id && (s.status || '').toLowerCase() === 'open' && !s.closed_at);
         if (existingIdx === -1) {
           let localBillsCount = 0;
           let localTotalSales = Number(localActiveSession.total_sales || 0);

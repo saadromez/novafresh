@@ -583,7 +583,7 @@ export default function BranchTerminalBackoffice({ currentUser }: any) {
           <div>
             <p className="text-[11px] font-bold text-gray-500 uppercase tracking-wider">Active Cashier Shifts</p>
             <p className="text-3xl font-black text-slate-900">
-              {overview.shifts?.filter((s: any) => s.status === 'open' || s.status === 'OPEN' || !s.closed_at).length || 0}
+              {overview.shifts?.filter((s: any) => (s.status || '').toLowerCase() === 'open' && !s.closed_at).length || 0}
             </p>
             <p className="text-[10px] text-amber-600 font-semibold">Logged-in cashiers</p>
           </div>
@@ -668,7 +668,9 @@ export default function BranchTerminalBackoffice({ currentUser }: any) {
                   if (!s) return false;
                   const sTerm = (s.terminal_id || '').trim().toLowerCase();
                   const tId = (term.id || '').trim().toLowerCase();
-                  const matchBranch = !s.branch_id || !term.branch_id || Number(s.branch_id) === Number(term.branch_id);
+                  const sBr = String(s.branch_id || '').trim().toLowerCase();
+                  const tBr = String(term.branch_id || '').trim().toLowerCase();
+                  const matchBranch = !sBr || !tBr || sBr === tBr;
                   const matchId = Boolean(sTerm && tId && sTerm === tId && matchBranch);
                   const isOpen = (s.status || '').toLowerCase() === 'open' && !s.closed_at;
                   return matchId && isOpen;
@@ -677,9 +679,11 @@ export default function BranchTerminalBackoffice({ currentUser }: any) {
                   if (!s) return false;
                   const sTerm = (s.terminal_id || '').trim().toLowerCase();
                   const tId = (term.id || '').trim().toLowerCase();
-                  const matchBranch = !s.branch_id || !term.branch_id || Number(s.branch_id) === Number(term.branch_id);
+                  const sBr = String(s.branch_id || '').trim().toLowerCase();
+                  const tBr = String(term.branch_id || '').trim().toLowerCase();
+                  const matchBranch = !sBr || !tBr || sBr === tBr;
                   const matchId = Boolean(sTerm && tId && sTerm === tId && matchBranch);
-                  const isClosed = (s.status || '').toLowerCase() === 'closed' || s.closed_at;
+                  const isClosed = (s.status || '').toLowerCase() === 'closed' || Boolean(s.closed_at);
                   return matchId && isClosed;
                 });
                 
@@ -1707,7 +1711,7 @@ export default function BranchTerminalBackoffice({ currentUser }: any) {
                         <tr><td colSpan={10} className="py-8 text-center text-gray-400">No session history on this terminal.</td></tr>
                       ) : (
                         terminalDetails.latestSessions.map((sess: any) => {
-                          const isClosed = sess.status === 'CLOSED' || sess.closed_at;
+                          const isClosed = (sess.status || '').toLowerCase() === 'closed' || Boolean(sess.closed_at);
                           const expected = computeExpectedCash(sess);
                           const actual = Number(sess.actual_cash || sess.closing_cash || 0);
                           const isUncounted = Boolean(sess.is_uncounted || (isClosed && actual === 0 && !sess.is_audited && !(sess.notes && sess.notes.includes('Audit'))));

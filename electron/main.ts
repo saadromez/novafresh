@@ -2703,18 +2703,76 @@ ipcMain.handle('get-products', async () => {
 
 
 
-ipcMain.handle('get-active-session', (_, customTerminalId) => {
+ipcMain.handle('get-active-session', async (_, customTerminalId) => {
   const config = getTerminalConfig(db);
   const terminalId = customTerminalId || config.current_terminal_id || 'TERM-01';
+  let isBackofficeServer = false;
+  try {
+    const tcRow = db.prepare("SELECT value FROM terminal_config WHERE key = 'device_mode'").get() as any;
+    isBackofficeServer = String(tcRow?.value || '').toLowerCase() === 'server';
+  } catch (_) {}
+
   let sess: any = db.prepare("SELECT * FROM sessions WHERE (status = 'OPEN' OR status = 'open') AND terminal_id = ? ORDER BY id DESC LIMIT 1").get(terminalId);
-  if (!sess) {
-    // If no session found for this specific terminal_id, check for any open session on this local database
+  if (!sess && !customTerminalId && !isBackofficeServer) {
     sess = db.prepare("SELECT * FROM sessions WHERE (status = 'OPEN' OR status = 'open') ORDER BY id DESC LIMIT 1").get();
     if (sess && !sess.terminal_id) {
       db.prepare("UPDATE sessions SET terminal_id = ? WHERE id = ?").run(terminalId, sess.id);
       sess.terminal_id = terminalId;
     }
   }
+
+  // If online, reconcile with live remote shift status so Backoffice/Admin or multi-PC terminals never show ended shifts as still active or miss open shifts
+  try {
+    const isOnline = await checkRemoteConnection(1500);
+    if (isOnline) {
+      const pool = getRemotePool();
+      const [remoteOpen]: any = await pool.query(`
+        SELECT * FROM novafreshmart_terminal_shifts
+        WHERE terminal_id = ? AND LOWER(status) = 'open' AND closed_at IS NULL
+        ORDER BY opened_at DESC LIMIT 1
+      `, [terminalId]);
+
+      if (sess) {
+        if (sess.synced === 0 && !isBackofficeServer) {
+          // Local POS just opened this session offline/pending push — keep local authoritative
+          return sess;
+        }
+        const remoteMatchId = sess.remote_id || `SH-${sess.branch_id || config.current_branch_id || 'BR-MAIN'}-${sess.terminal_id || terminalId}-${sess.id}`;
+        const [remoteExact]: any = await pool.query(
+          "SELECT id, status, closed_at FROM novafreshmart_terminal_shifts WHERE id = ? LIMIT 1",
+          [remoteMatchId]
+        );
+        if (Array.isArray(remoteExact) && remoteExact.length > 0) {
+          const r = remoteExact[0];
+          if ((r.status || '').toLowerCase() === 'closed' || r.closed_at) {
+            db.prepare("UPDATE sessions SET status = 'CLOSED', closed_at = COALESCE(closed_at, ?), synced = 1 WHERE id = ?")
+              .run(r.closed_at || getSriLankaNowString(), sess.id);
+            sess = null;
+          }
+        } else if (isBackofficeServer) {
+          sess = null;
+        }
+      }
+
+      if (!sess && Array.isArray(remoteOpen) && remoteOpen.length > 0) {
+        // Check that this POS didn't just close this exact remote shift locally offline
+        const r = remoteOpen[0];
+        const localClosedBlock: any = !isBackofficeServer ? db.prepare(`
+          SELECT id FROM sessions
+          WHERE terminal_id = ? AND UPPER(status) = 'CLOSED' AND synced = 0 AND (remote_id = ? OR closed_at >= ?)
+          LIMIT 1
+        `).get(terminalId, r.id, typeof r.opened_at === 'string' ? r.opened_at.replace('T', ' ').slice(0, 19) : '') : null;
+
+        if (!localClosedBlock) {
+          return {
+            ...r,
+            status: 'OPEN'
+          };
+        }
+      }
+    }
+  } catch (_) {}
+
   return sess || null;
 })
 
@@ -3002,7 +3060,7 @@ ipcMain.handle('close-session', async (_, { sessionId, actualCash, expectedCash,
       const isOnline = await checkRemoteConnection(2500);
       if (isOnline) {
         const pool = getRemotePool();
-        await pool.query(`
+        const [updRes]: any = await pool.query(`
           UPDATE novafreshmart_terminal_shifts
           SET status = 'closed', closed_at = ?,
               closing_cash = ?, expected_cash = ?, cash_sales = ?,
@@ -3018,7 +3076,9 @@ ipcMain.handle('close-session', async (_, { sessionId, actualCash, expectedCash,
           String(sessionId), targetRemoteId, `SH-${targetBranch}-${targetTerm}-${sessionId}`,
           targetTerm
         ]);
-        remoteUpdated = true;
+        if (updRes && Number(updRes.affectedRows || 0) > 0) {
+          remoteUpdated = true;
+        }
       }
     } catch (err: any) {
       console.warn('[close-session] Could not update remote shift immediately:', err);
@@ -4091,7 +4151,7 @@ ipcMain.handle('get-terminal-details', async (_, terminalId) => {
           FROM novafreshmart_terminal_shifts s
           LEFT JOIN novafreshmart_branches b ON s.branch_id = b.id
           LEFT JOIN novafreshmart_terminals t ON s.terminal_id = t.id
-          WHERE s.terminal_id = ? AND (s.status = 'open' OR s.status = 'OPEN') AND s.closed_at IS NULL
+          WHERE s.terminal_id = ? AND LOWER(s.status) = 'open' AND (s.closed_at IS NULL OR s.closed_at = '')
           ORDER BY s.opened_at DESC LIMIT 1
         `, [terminalId]);
 
@@ -4104,7 +4164,7 @@ ipcMain.handle('get-terminal-details', async (_, terminalId) => {
             SELECT 
               COUNT(*) as total_bills,
               COALESCE(SUM(total), 0) as gross_sales,
-              COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' AND COALESCE(card_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total WHEN cash_paid != 0 THEN (cash_paid - COALESCE(change_returned, 0)) ELSE 0 END), 0) as cash_sales,
+              COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' AND COALESCE(card_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total WHEN cash_paid != 0 THEN CASE WHEN (COALESCE(cash_paid, 0) + COALESCE(card_paid, 0) + COALESCE(other_paid, 0)) > (total + 0.01) THEN (cash_paid - COALESCE(change_returned, 0)) ELSE cash_paid END ELSE 0 END), 0) as cash_sales,
               COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' AND COALESCE(cash_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total ELSE COALESCE(card_paid, 0) END), 0) as card_sales,
               COALESCE(SUM(CASE WHEN UPPER(payment_method) NOT IN ('CASH', 'CARD') AND UPPER(payment_method) NOT LIKE 'SPLIT%' AND COALESCE(cash_paid, 0) = 0 AND COALESCE(card_paid, 0) = 0 THEN total ELSE COALESCE(other_paid, 0) END), 0) as other_sales
             FROM novafreshmart_sales
@@ -4129,18 +4189,19 @@ ipcMain.handle('get-terminal-details', async (_, terminalId) => {
 
           const ss = (salesStats && salesStats[0]) || {};
           const tx = (txStats && txStats[0]) || {};
-          const liveSales = Number(ss.gross_sales ?? rawShift.total_sales ?? 0);
           const liveBills = Number(ss.total_bills || 0);
-          const liveCash = Number(ss.cash_sales ?? rawShift.cash_sales ?? 0);
-          const liveCard = Number(ss.card_sales ?? rawShift.card_sales ?? 0);
-          const liveOther = Number(ss.other_sales ?? rawShift.other_sales ?? 0);
-          const liveCashIn = Number(tx.cash_in ?? rawShift.cash_in ?? 0);
-          const liveCashOut = Number(tx.cash_out ?? rawShift.cash_out ?? 0);
+          const liveSales = liveBills > 0 ? Number(ss.gross_sales || 0) : Number(rawShift.total_sales || 0);
+          const liveCash = liveBills > 0 ? Number(ss.cash_sales || 0) : Number(rawShift.cash_sales || 0);
+          const liveCard = liveBills > 0 ? Number(ss.card_sales || 0) : Number(rawShift.card_sales || 0);
+          const liveOther = liveBills > 0 ? Number(ss.other_sales || 0) : Number(rawShift.other_sales || 0);
+          const liveCashIn = Number(tx.cash_in || 0) > 0 ? Number(tx.cash_in) : Number(rawShift.cash_in || 0);
+          const liveCashOut = Number(tx.cash_out || 0) > 0 ? Number(tx.cash_out) : Number(rawShift.cash_out || 0);
           const openCash = Number(rawShift.opening_cash || 0);
           const expectedCash = openCash + liveCash + liveCashIn - liveCashOut;
 
           activeSession = {
             ...rawShift,
+            total_sales: liveSales,
             cash_sales: liveCash,
             card_sales: liveCard,
             other_sales: liveOther,
@@ -4519,6 +4580,19 @@ ipcMain.handle('record-shift-handover', async (_, data: any) => {
       db.prepare("UPDATE sessions SET username = ?, synced = 0 WHERE id = ?").run(data.incomingCashier, data.sessionId);
     } catch (err) {}
 
+    // Immediately sync updated cashier username to remote open shift if online
+    try {
+      const isOnline = await checkRemoteConnection(1500);
+      if (isOnline) {
+        const pool = getRemotePool();
+        const remoteId = `SH-${branchId}-${terminalId}-${data.sessionId}`;
+        await pool.query(
+          "UPDATE novafreshmart_terminal_shifts SET username = ?, synced_at = CURRENT_TIMESTAMP WHERE id = ? OR (terminal_id = ? AND LOWER(status) = 'open')",
+          [data.incomingCashier, remoteId, terminalId]
+        );
+      }
+    } catch (_) {}
+
     // Log terminal activity
     logTerminalActivity(db, {
       branchId,
@@ -4528,6 +4602,7 @@ ipcMain.handle('record-shift-handover', async (_, data: any) => {
       details: `Shift handover: ${data.outgoingCashier} -> ${data.incomingCashier}. Counted: Rs. ${Number(data.countedCash || 0).toFixed(2)}, Variance: Rs. ${Number(data.cashVariance || 0).toFixed(2)}.`
     }).catch(() => {});
 
+    setTimeout(() => runFullSync(db).catch(() => {}), 500);
     return { success: true, id: res.lastInsertRowid };
   } catch (err: any) {
     console.error('record-shift-handover error:', err);
