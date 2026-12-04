@@ -86,16 +86,28 @@ export default function CheckoutModal({ total, onComplete, onCancel, customer, c
       return;
     }
 
+    const netCash = numCash > change ? Number((numCash - change).toFixed(2)) : 0;
+    const usedMethods = [
+      netCash > 0 ? 'Cash' : '',
+      numCard > 0 ? 'Card' : '',
+      numBank > 0 ? 'Bank' : '',
+      numVoucher > 0 ? 'Voucher' : '',
+      numCredit > 0 ? 'Credit' : ''
+    ].filter(Boolean);
+
     let primaryMethod = 'Cash';
-    if (numCard > numCash) primaryMethod = 'Card';
-    if (numBank > numCard && numBank > numCash) primaryMethod = 'Bank';
-    if (numVoucher > numCard && numVoucher > numCash && numVoucher > numBank) primaryMethod = 'Voucher';
-    if (numCredit > numCash && numCredit > numCard && numCredit > numBank && numCredit > numVoucher) primaryMethod = 'Credit';
+    if (usedMethods.length > 1) {
+      primaryMethod = `Split (${usedMethods.join(' + ')})`;
+    } else if (usedMethods.length === 1) {
+      primaryMethod = usedMethods[0];
+    } else if (numPointsDiscount > 0) {
+      primaryMethod = 'Points';
+    }
 
     onComplete({ 
       method: primaryMethod, 
       split: { 
-        cash: numCash > change ? numCash - change : 0, 
+        cash: netCash, 
         card: numCard, 
         bank: numBank, 
         credit: numCredit,

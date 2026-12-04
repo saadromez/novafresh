@@ -314,7 +314,21 @@ function ensureAllSchemaColumns(database: any) {
   addCol('purchase_order_items', 'synced', 'INTEGER DEFAULT 0');
 
   // 14. grn & grn_items
+  addCol('grn', 'po_id', 'INTEGER');
   addCol('grn', 'supplier_id', 'INTEGER');
+  addCol('grn', 'grn_no', 'TEXT');
+  addCol('grn', 'grn_number', 'TEXT');
+  addCol('grn', 'supplier_invoice_no', 'TEXT');
+  addCol('grn', 'received_date', 'TEXT');
+  addCol('grn', 'received_at', 'TEXT');
+  addCol('grn', 'created_at', 'TEXT');
+  addCol('grn', 'status', 'TEXT DEFAULT "RECEIVED"');
+  addCol('grn', 'total_amount', 'REAL DEFAULT 0');
+  addCol('grn', 'total_cost', 'REAL DEFAULT 0');
+  addCol('grn', 'notes', 'TEXT');
+  addCol('grn', 'received_by', 'TEXT');
+  addCol('grn', 'approved_by', 'TEXT');
+  addCol('grn', 'items_json', 'TEXT');
   addCol('grn', 'synced', 'INTEGER DEFAULT 0');
   addCol('grn', 'remote_id', 'TEXT');
   addCol('grn_items', 'variant_id', 'INTEGER');
@@ -2729,6 +2743,68 @@ ipcMain.handle('get-all-sessions', async (_, filter?: { startDate?: string; endD
 
         const [remoteShifts]: any = await pool.query(remoteSql, rParams);
         if (Array.isArray(remoteShifts) && remoteShifts.length > 0) {
+          // Enrich remote shifts with live sales and cash movements from MariaDB
+          const shiftSalesMap = new Map<string, { count: number; revenue: number; cash: number; card: number; other: number }>();
+          const shiftTxMap = new Map<string, { cash_in: number; cash_out: number }>();
+          try {
+            const [salesAgg]: any = await pool.query(`
+              SELECT 
+                shift_id,
+                terminal_id,
+                COUNT(*) as bill_count,
+                COALESCE(SUM(total), 0) as shift_revenue,
+                COALESCE(SUM(CASE
+                  WHEN UPPER(payment_method) = 'CASH' AND COALESCE(card_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total
+                  WHEN cash_paid != 0 THEN (cash_paid - COALESCE(change_returned, 0))
+                  ELSE 0
+                END), 0) as shift_cash,
+                COALESCE(SUM(CASE
+                  WHEN UPPER(payment_method) = 'CARD' AND COALESCE(cash_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total
+                  ELSE COALESCE(card_paid, 0)
+                END), 0) as shift_card,
+                COALESCE(SUM(CASE
+                  WHEN UPPER(payment_method) NOT IN ('CASH', 'CARD') AND UPPER(payment_method) NOT LIKE 'SPLIT%' AND COALESCE(cash_paid, 0) = 0 AND COALESCE(card_paid, 0) = 0 THEN total
+                  ELSE COALESCE(other_paid, 0)
+                END), 0) as shift_other
+              FROM novafreshmart_sales
+              GROUP BY shift_id, terminal_id
+            `);
+            if (Array.isArray(salesAgg)) {
+              for (const ss of salesAgg) {
+                const val = {
+                  count: Number(ss.bill_count || 0),
+                  revenue: Number(ss.shift_revenue || 0),
+                  cash: Number(ss.shift_cash || 0),
+                  card: Number(ss.shift_card || 0),
+                  other: Number(ss.shift_other || 0)
+                };
+                if (ss.shift_id) {
+                  shiftSalesMap.set(String(ss.shift_id), val);
+                  if (ss.terminal_id) shiftSalesMap.set(`${ss.terminal_id}::${ss.shift_id}`, val);
+                }
+              }
+            }
+
+            const [txAgg]: any = await pool.query(`
+              SELECT
+                shift_id,
+                terminal_id,
+                COALESCE(SUM(CASE WHEN UPPER(type) = 'CASH_IN' THEN amount ELSE 0 END), 0) as cash_in,
+                COALESCE(SUM(CASE WHEN UPPER(type) IN ('CASH_OUT', 'EXPENSE') THEN amount ELSE 0 END), 0) as cash_out
+              FROM novafreshmart_session_transactions
+              GROUP BY shift_id, terminal_id
+            `);
+            if (Array.isArray(txAgg)) {
+              for (const stx of txAgg) {
+                const val = { cash_in: Number(stx.cash_in || 0), cash_out: Number(stx.cash_out || 0) };
+                if (stx.shift_id) {
+                  shiftTxMap.set(String(stx.shift_id), val);
+                  if (stx.terminal_id) shiftTxMap.set(`${stx.terminal_id}::${stx.shift_id}`, val);
+                }
+              }
+            }
+          } catch (_) {}
+
           let localSql = "SELECT * FROM sessions WHERE 1=1";
           const lParams: any[] = [];
           if (filter?.terminalId && filter.terminalId !== 'ALL') {
@@ -2746,14 +2822,50 @@ ipcMain.handle('get-all-sessions', async (_, filter?: { startDate?: string; endD
           localSql += " ORDER BY id DESC LIMIT " + limit;
 
           const localSessions = db.prepare(localSql).all(...lParams) as any[];
-          const remoteIds = new Set(remoteShifts.map((r: any) => r.id));
-          const result = remoteShifts.map((r: any) => ({
-            ...r,
-            actual_cash: r.actual_cash != null ? Number(r.actual_cash) : (r.closing_cash != null ? Number(r.closing_cash) : null),
-            closing_cash: r.closing_cash != null ? Number(r.closing_cash) : (r.actual_cash != null ? Number(r.actual_cash) : null)
-          }));
+          const localByKey = new Map<string, any>();
           for (const ls of localSessions) {
-            if (!remoteIds.has(ls.remote_id) && !remoteIds.has(ls.id)) {
+            if (ls.remote_id) localByKey.set(String(ls.remote_id), ls);
+            const fallbackRemote = `SH-${ls.branch_id || 'BR-MAIN'}-${ls.terminal_id || 'TERM-01'}-${ls.id}`;
+            localByKey.set(fallbackRemote, ls);
+          }
+
+          const remoteIds = new Set(remoteShifts.map((r: any) => String(r.id)));
+          const result = remoteShifts.map((r: any) => {
+            const shiftIdStr = String(r.id);
+            const numSuffix = shiftIdStr.split('-').pop() || shiftIdStr;
+            const sm = shiftSalesMap.get(shiftIdStr) || shiftSalesMap.get(`${r.terminal_id}::${numSuffix}`);
+            const tx = shiftTxMap.get(shiftIdStr) || shiftTxMap.get(`${r.terminal_id}::${numSuffix}`);
+            const totalSales = sm ? sm.revenue : Number(r.total_sales || 0);
+            const cashSales = sm ? sm.cash : Number(r.cash_sales || 0);
+            const cardSales = sm ? sm.card : Number(r.card_sales || 0);
+            const otherSales = sm ? sm.other : Number(r.other_sales || 0);
+            const cashIn = tx ? tx.cash_in : Number(r.cash_in || 0);
+            const cashOut = tx ? tx.cash_out : Number(r.cash_out || 0);
+            const expectedCash = Number(r.opening_cash || 0) + cashSales + cashIn - cashOut;
+
+            // If local terminal has fresher unsynced changes for this exact shift, prefer local status/totals
+            const localMatch = localByKey.get(shiftIdStr);
+            const useLocalOverride = localMatch && localMatch.synced === 0;
+
+            return {
+              ...r,
+              total_sales: useLocalOverride ? Number(localMatch.total_sales || totalSales) : totalSales,
+              cash_sales: useLocalOverride ? Number(localMatch.cash_sales || cashSales) : cashSales,
+              card_sales: useLocalOverride ? Number(localMatch.card_sales || cardSales) : cardSales,
+              other_sales: useLocalOverride ? Number(localMatch.other_sales || otherSales) : otherSales,
+              cash_in: useLocalOverride ? Number(localMatch.cash_in || cashIn) : cashIn,
+              cash_out: useLocalOverride ? Number(localMatch.cash_out || cashOut) : cashOut,
+              expected_cash: useLocalOverride ? Number(localMatch.expected_cash || expectedCash) : expectedCash,
+              status: useLocalOverride ? localMatch.status : r.status,
+              closed_at: useLocalOverride ? localMatch.closed_at : r.closed_at,
+              bill_count: sm ? sm.count : (Number(totalSales) > 0 ? 1 : 0),
+              actual_cash: r.actual_cash != null ? Number(r.actual_cash) : (r.closing_cash != null ? Number(r.closing_cash) : null),
+              closing_cash: r.closing_cash != null ? Number(r.closing_cash) : (r.actual_cash != null ? Number(r.actual_cash) : null)
+            };
+          });
+          for (const ls of localSessions) {
+            const fallbackRemote = `SH-${ls.branch_id || 'BR-MAIN'}-${ls.terminal_id || 'TERM-01'}-${ls.id}`;
+            if (!remoteIds.has(String(ls.remote_id || '')) && !remoteIds.has(String(ls.id)) && !remoteIds.has(fallbackRemote)) {
               result.push({
                 ...ls,
                 actual_cash: ls.actual_cash != null ? Number(ls.actual_cash) : (ls.closing_cash != null ? Number(ls.closing_cash) : null),
@@ -2964,12 +3076,29 @@ ipcMain.handle('force-reset-terminal-session', async (_, customTerminalId) => {
   return { success: true };
 });
 
-ipcMain.handle('get-session-details', async (_, sessionId) => {
+ipcMain.handle('get-session-details', async (_, sessionIdArg) => {
+  const isObj = sessionIdArg && typeof sessionIdArg === 'object';
+  const sessionId = isObj ? (sessionIdArg.remote_id || sessionIdArg.id || sessionIdArg.sessionId || '') : sessionIdArg;
+  const argRemoteId = isObj && sessionIdArg.remote_id ? String(sessionIdArg.remote_id) : null;
+  const argLocalId = isObj && sessionIdArg.id != null ? Number(sessionIdArg.id) : null;
+  const argTerminalId = isObj && sessionIdArg.terminal_id ? String(sessionIdArg.terminal_id) : null;
+
   const rawId = String(sessionId || '').trim();
   const numericMatch = rawId.match(/(\d+)$/);
-  const numericId = numericMatch ? Number(numericMatch[1]) : (isNaN(Number(rawId)) ? null : Number(rawId));
+  const numericId = (argLocalId && Number.isFinite(argLocalId))
+    ? argLocalId
+    : (numericMatch ? Number(numericMatch[1]) : (isNaN(Number(rawId)) ? null : Number(rawId)));
+  const lookupKey = argRemoteId || rawId;
 
-  let session: any = db.prepare('SELECT * FROM sessions WHERE id = ? OR remote_id = ? OR id = ?').get(sessionId, sessionId, numericId);
+  let session: any = db.prepare(`
+    SELECT * FROM sessions 
+    WHERE (id = ? OR remote_id = ? OR (? IS NOT NULL AND id = ? AND (? IS NULL OR terminal_id = ?)))
+    ORDER BY id DESC LIMIT 1
+  `).get(rawId, lookupKey, numericId, numericId, argTerminalId, argTerminalId);
+  if (!session && numericId) {
+    session = db.prepare('SELECT * FROM sessions WHERE id = ? OR remote_id = ? LIMIT 1').get(numericId, lookupKey);
+  }
+
   let transactions: any[] = [];
   let invoices: any[] = [];
 
@@ -2981,7 +3110,7 @@ ipcMain.handle('get-session-details', async (_, sessionId) => {
          OR session_id = ?
          OR (terminal_id = ? AND created_at >= ? AND (created_at <= ? OR ? IS NULL))
       ORDER BY created_at ASC, id ASC
-    `).all(session.id, shiftId, sessionId, numericId, session.terminal_id, session.opened_at, session.closed_at, session.closed_at);
+    `).all(session.id, shiftId, lookupKey, numericId, session.terminal_id, session.opened_at, session.closed_at, session.closed_at);
     invoices = db.prepare('SELECT * FROM invoices WHERE session_id = ? OR session_id = ? ORDER BY id ASC').all(session.id, numericId || session.id);
 
     // If no direct session_id match (e.g. from cloud pull or legacy records), look up by shift time window & terminal
@@ -3016,7 +3145,7 @@ ipcMain.handle('get-session-details', async (_, sessionId) => {
         if (!session) {
           const [remoteShifts]: any = await pool.query(
             "SELECT * FROM novafreshmart_terminal_shifts WHERE id = ? OR id LIKE ? OR id = ? LIMIT 1",
-            [sessionId, `%-${sessionId}`, `SH-%-${numericId}`]
+            [lookupKey, `%-${rawId}`, `SH-%-${numericId}`]
           );
           if (Array.isArray(remoteShifts) && remoteShifts.length > 0) {
             session = remoteShifts[0];
@@ -3263,13 +3392,23 @@ ipcMain.handle('checkout', async (_, {
   const ledgerStmt = db.prepare('INSERT INTO inventory_ledger (product_id, transaction_type, reference_id, qty_change, balance_after, unit_cost, notes, created_by, created_at, synced) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)');
 
   let invoiceId = 0;
-  
-  const cPaid = Number(cashPaid || (method === 'Cash' ? finalTotal : 0));
-  const cdPaid = Number(cardPaid || (method === 'Card' ? finalTotal : 0));
-  const oPaid = Number(otherPaid || (method !== 'Cash' && method !== 'Card' ? finalTotal : 0));
-  const netCashReceived = String(method || '').toUpperCase() === 'CASH'
+
+  const upperMethod = String(method || '').toUpperCase();
+  const isSplitMethod = upperMethod.startsWith('SPLIT');
+  const hasExplicitTenders = Number(cashPaid || 0) !== 0 || Number(cardPaid || 0) !== 0 || Number(otherPaid || 0) !== 0;
+  const cPaid = hasExplicitTenders
+    ? Number(cashPaid || 0)
+    : (!isSplitMethod && upperMethod === 'CASH' ? finalTotal : 0);
+  const cdPaid = hasExplicitTenders
+    ? Number(cardPaid || 0)
+    : (!isSplitMethod && upperMethod === 'CARD' ? finalTotal : 0);
+  const oPaid = hasExplicitTenders
+    ? Number(otherPaid || 0)
+    : (!isSplitMethod && upperMethod !== 'CASH' && upperMethod !== 'CARD' ? finalTotal : 0);
+  const chgRet = Number(changeReturned || 0);
+  const netCashReceived = (!hasExplicitTenders && upperMethod === 'CASH')
     ? Number(finalTotal || 0)
-    : (cPaid !== 0 ? (cPaid - Number(changeReturned || 0)) : 0);
+    : (cPaid !== 0 ? ((cPaid + cdPaid + oPaid) > (finalTotal + 0.01) ? (cPaid - chgRet) : cPaid) : 0);
   const modifiedBatchIds: number[] = [];
 
   const transaction = db.transaction((cartItemsToSave) => {
@@ -3530,7 +3669,13 @@ ipcMain.handle('checkout', async (_, {
           payment_method, cash_paid, card_paid, other_paid, balance_due, change_returned,
           status, created_at, items_json, sale_type, parent_invoice_id
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?)
-        ON DUPLICATE KEY UPDATE total = VALUES(total), status = 'completed'
+        ON DUPLICATE KEY UPDATE
+          total = VALUES(total),
+          payment_method = VALUES(payment_method),
+          cash_paid = VALUES(cash_paid),
+          card_paid = VALUES(card_paid),
+          other_paid = VALUES(other_paid),
+          status = 'completed'
       `, [
         remoteSaleId, branchId, terminalId, resolvedSessionId ? String(resolvedSessionId) : null,
         invoiceNumber, cashier, orderType, tableNo,
@@ -3954,14 +4099,14 @@ ipcMain.handle('get-terminal-details', async (_, terminalId) => {
         if (remoteActiveShifts && remoteActiveShifts.length > 0) {
           const rawShift = remoteActiveShifts[0];
           const numSuffix = String(rawShift.id || '').split('-').pop() || String(rawShift.id || '');
-          // Real-time sales during this active shift (net cash = total for CASH, cash_paid - change_returned for split)
+          // Real-time sales during this active shift (split-safe payment breakdown)
           const [salesStats]: any = await pool.query(`
             SELECT 
               COUNT(*) as total_bills,
               COALESCE(SUM(total), 0) as gross_sales,
-              COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' THEN total WHEN cash_paid != 0 THEN (cash_paid - COALESCE(change_returned, 0)) ELSE 0 END), 0) as cash_sales,
-              COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' THEN total ELSE card_paid END), 0) as card_sales,
-              COALESCE(SUM(CASE WHEN UPPER(payment_method) NOT IN ('CASH', 'CARD') THEN total ELSE other_paid END), 0) as other_sales
+              COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' AND COALESCE(card_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total WHEN cash_paid != 0 THEN (cash_paid - COALESCE(change_returned, 0)) ELSE 0 END), 0) as cash_sales,
+              COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' AND COALESCE(cash_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total ELSE COALESCE(card_paid, 0) END), 0) as card_sales,
+              COALESCE(SUM(CASE WHEN UPPER(payment_method) NOT IN ('CASH', 'CARD') AND UPPER(payment_method) NOT LIKE 'SPLIT%' AND COALESCE(cash_paid, 0) = 0 AND COALESCE(card_paid, 0) = 0 THEN total ELSE COALESCE(other_paid, 0) END), 0) as other_sales
             FROM novafreshmart_sales
             WHERE terminal_id = ? 
               AND (shift_id = ? OR shift_id = ? OR (created_at >= ? AND (created_at <= ? OR ? IS NULL)))
@@ -4007,15 +4152,6 @@ ipcMain.handle('get-terminal-details', async (_, terminalId) => {
             expected_cash: expectedCash,
             is_online_live: true
           };
-        } else {
-          // If remote cloud shows NO open shift, ensure local SQLite doesn't keep a ghost session open
-          try {
-            db.prepare(`
-              UPDATE sessions 
-              SET status = 'CLOSED', closed_at = COALESCE(closed_at, CURRENT_TIMESTAMP) 
-              WHERE terminal_id = ? AND (status = 'OPEN' OR status = 'open')
-            `).run(terminalId);
-          } catch (_) {}
         }
 
         // 3. Latest shifts
@@ -4027,6 +4163,41 @@ ipcMain.handle('get-terminal-details', async (_, terminalId) => {
           WHERE s.terminal_id = ?
           ORDER BY s.opened_at DESC LIMIT 20
         `, [terminalId]);
+
+        if (!activeSession) {
+          // Only close a local open session if remote explicitly shows that exact shift was closed;
+          // otherwise preserve an unsynced newly opened local session.
+          try {
+            const localOpen: any = db.prepare(`
+              SELECT * FROM sessions
+              WHERE terminal_id = ? AND (status = 'OPEN' OR status = 'open')
+              ORDER BY id DESC LIMIT 1
+            `).get(terminalId);
+            if (localOpen) {
+              const matchingClosed = Array.isArray(latestShifts) && latestShifts.find((rs: any) =>
+                (rs.id === localOpen.remote_id || rs.id === `SH-${localOpen.branch_id || 'BR-MAIN'}-${terminalId}-${localOpen.id}`) &&
+                ((rs.status || '').toLowerCase() === 'closed' || Boolean(rs.closed_at))
+              );
+              if (matchingClosed) {
+                db.prepare(`
+                  UPDATE sessions SET status = 'CLOSED', closed_at = COALESCE(closed_at, ?)
+                  WHERE id = ?
+                `).run(matchingClosed.closed_at || getSriLankaNowString(), localOpen.id);
+              } else {
+                const openCash = Number(localOpen.opening_cash || 0);
+                const liveCash = Number(localOpen.cash_sales || 0);
+                const liveIn = Number(localOpen.cash_in || 0);
+                const liveOut = Number(localOpen.cash_out || 0);
+                activeSession = {
+                  ...localOpen,
+                  live_sales: Number(localOpen.total_sales || 0),
+                  live_cash: liveCash,
+                  expected_cash: openCash + liveCash + liveIn - liveOut
+                };
+              }
+            }
+          } catch (_) {}
+        }
 
         // 4. Latest invoices
         const [remoteSales]: any = await pool.query(`
@@ -4043,8 +4214,8 @@ ipcMain.handle('get-terminal-details', async (_, terminalId) => {
           SELECT 
             COUNT(*) as total_bills,
             COALESCE(SUM(total), 0) as gross_revenue,
-            COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' THEN total WHEN cash_paid != 0 THEN (cash_paid - COALESCE(change_returned, 0)) ELSE 0 END), 0) as cash_revenue,
-            COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' THEN total ELSE card_paid END), 0) as card_revenue
+            COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' AND COALESCE(card_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total WHEN cash_paid != 0 THEN (cash_paid - COALESCE(change_returned, 0)) ELSE 0 END), 0) as cash_revenue,
+            COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' AND COALESCE(cash_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total ELSE COALESCE(card_paid, 0) END), 0) as card_revenue
           FROM novafreshmart_sales 
           WHERE terminal_id = ?
         `, [terminalId]);
@@ -7084,9 +7255,9 @@ ipcMain.handle('add-promotion', (_, promo) => {
     `).all(resolvedSuppId);
 
     const directGrns = db.prepare(`
-      SELECT g.id, COALESCE(g.received_date, g.created_at) as date, 'DIRECT_GRN' as type,
+      SELECT g.id, COALESCE(g.received_date, g.received_at, g.created_at) as date, 'DIRECT_GRN' as type,
              COALESCE(g.total_amount, g.total_cost, 0) as amount,
-             g.status, COALESCE(g.supplier_invoice_no, g.grn_number, 'GRN-' || g.id) as ref,
+             g.status, COALESCE(g.supplier_invoice_no, g.grn_number, g.grn_no, 'GRN-' || g.id) as ref,
              NULL as cheque_date, g.notes
       FROM grn g
       WHERE g.supplier_id = ? AND (g.po_id IS NULL OR g.po_id = 0) AND g.status = 'APPROVED'

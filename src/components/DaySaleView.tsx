@@ -342,7 +342,7 @@ export default function DaySaleView({ session, invoices = [], loadSession, loadI
       const changeRet = Number(i.change_returned || 0);
 
       const hasMultiTenders = [cashPaid > 0, cardPaid > 0, otherPaid > 0].filter(Boolean).length > 1;
-      const isSplit = pm === 'SPLIT' || hasMultiTenders;
+      const isSplit = pm === 'SPLIT' || pm.startsWith('SPLIT') || hasMultiTenders;
 
       if (isSplit) {
         splitCount++;

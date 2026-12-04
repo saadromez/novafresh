@@ -264,6 +264,24 @@ export function initLocalSchema(db: Database.Database) {
   addColumnSafely('categories', 'synced INTEGER DEFAULT 0');
   addColumnSafely('categories', 'remote_id TEXT');
 
+  addColumnSafely('grn', 'po_id INTEGER');
+  addColumnSafely('grn', 'supplier_id INTEGER');
+  addColumnSafely('grn', 'grn_no TEXT');
+  addColumnSafely('grn', 'grn_number TEXT');
+  addColumnSafely('grn', 'supplier_invoice_no TEXT');
+  addColumnSafely('grn', 'received_date TEXT');
+  addColumnSafely('grn', 'received_at TEXT');
+  addColumnSafely('grn', 'created_at TEXT');
+  addColumnSafely('grn', 'status TEXT DEFAULT "RECEIVED"');
+  addColumnSafely('grn', 'total_amount REAL DEFAULT 0');
+  addColumnSafely('grn', 'total_cost REAL DEFAULT 0');
+  addColumnSafely('grn', 'notes TEXT');
+  addColumnSafely('grn', 'received_by TEXT');
+  addColumnSafely('grn', 'approved_by TEXT');
+  addColumnSafely('grn', 'items_json TEXT');
+  addColumnSafely('grn', 'synced INTEGER DEFAULT 0');
+  addColumnSafely('grn', 'remote_id TEXT');
+
   addColumnSafely('expenses', 'branch_id TEXT DEFAULT "BR-MAIN"');
   addColumnSafely('expenses', 'terminal_id TEXT DEFAULT "TERM-01"');
   addColumnSafely('expenses', 'synced INTEGER DEFAULT 0');
@@ -522,6 +540,12 @@ export async function pushUnsyncedData(db: Database.Database) {
           total = VALUES(total),
           discount = VALUES(discount),
           subtotal = VALUES(subtotal),
+          payment_method = VALUES(payment_method),
+          cash_paid = VALUES(cash_paid),
+          card_paid = VALUES(card_paid),
+          other_paid = VALUES(other_paid),
+          balance_due = VALUES(balance_due),
+          change_returned = VALUES(change_returned),
           status = VALUES(status),
           items_json = VALUES(items_json),
           sale_type = VALUES(sale_type),
@@ -544,8 +568,8 @@ export async function pushUnsyncedData(db: Database.Database) {
         0,
         totalToPush,
         inv.payment_method || 'Cash',
-        Number(inv.cash_paid || (inv.payment_method === 'Cash' ? totalToPush : 0)),
-        Number(inv.card_paid || (inv.payment_method === 'Card' ? totalToPush : 0)),
+        (inv.cash_paid != null && Number(inv.cash_paid) !== 0) ? Number(inv.cash_paid) : (String(inv.payment_method || '').toUpperCase() === 'CASH' ? totalToPush : Number(inv.cash_paid || 0)),
+        (inv.card_paid != null && Number(inv.card_paid) !== 0) ? Number(inv.card_paid) : (String(inv.payment_method || '').toUpperCase() === 'CARD' ? totalToPush : Number(inv.card_paid || 0)),
         Number(inv.other_paid || 0),
         Number(inv.balance_due || 0),
         Number(inv.change_returned || 0),
@@ -629,12 +653,12 @@ export async function pushUnsyncedData(db: Database.Database) {
           COUNT(*) as cnt,
           COALESCE(SUM(total), 0) as tot,
           COALESCE(SUM(CASE 
-            WHEN UPPER(payment_method) = 'CASH' THEN total
-            WHEN cash_paid != 0 THEN (cash_paid - COALESCE(change_returned, 0))
+            WHEN UPPER(payment_method) = 'CASH' AND COALESCE(card_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total
+            WHEN cash_paid != 0 THEN CASE WHEN (COALESCE(cash_paid, 0) + COALESCE(card_paid, 0) + COALESCE(other_paid, 0)) > (total + 0.01) THEN (cash_paid - COALESCE(change_returned, 0)) ELSE cash_paid END
             ELSE 0 
           END), 0) as cash,
-          COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' THEN total ELSE card_paid END), 0) as card,
-          COALESCE(SUM(CASE WHEN UPPER(payment_method) NOT IN ('CASH', 'CARD') THEN total ELSE other_paid END), 0) as oth
+          COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' AND COALESCE(cash_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total ELSE COALESCE(card_paid, 0) END), 0) as card,
+          COALESCE(SUM(CASE WHEN UPPER(payment_method) NOT IN ('CASH', 'CARD') AND UPPER(payment_method) NOT LIKE 'SPLIT%' AND COALESCE(cash_paid, 0) = 0 AND COALESCE(card_paid, 0) = 0 THEN total ELSE COALESCE(other_paid, 0) END), 0) as oth
         FROM invoices
         WHERE session_id = ? OR (terminal_id = ? AND (created_at >= ? AND (created_at <= ? OR ? IS NULL)))
       `).get(sess.id, sess.terminal_id || currentTermId, sess.opened_at, sess.closed_at, sess.closed_at);
@@ -725,31 +749,39 @@ export async function pushUnsyncedData(db: Database.Database) {
       db.prepare('UPDATE sessions SET synced = 1, remote_id = ?, cash_in = ?, cash_out = ?, discrepancy = ? WHERE id = ?').run(shiftId, cashIn, cashOut, discrepancy, sess.id);
     }
 
-    // Authority safeguard: ensure remote MariaDB never keeps stale 'open' rows for this terminal
-    const localOpenRow: any = db.prepare(`
-      SELECT id, remote_id, branch_id, terminal_id
-      FROM sessions
-      WHERE (terminal_id = ? OR terminal_id IS NULL) AND UPPER(status) = 'OPEN'
-      ORDER BY id DESC LIMIT 1
-    `).get(currentTermId);
-    if (!localOpenRow) {
-      const latestClosed: any = db.prepare(`
-        SELECT closed_at FROM sessions
-        WHERE (terminal_id = ? OR terminal_id IS NULL) AND UPPER(status) = 'CLOSED'
+    // Authority safeguard: only POS terminal devices that have local session history for currentTermId
+    // should clean up stale remote 'open' rows (never allow Backoffice/server laptops or fresh PCs sharing TERM-01 to close another terminal's live shift).
+    const devModeRow: any = db.prepare("SELECT value FROM settings WHERE key = 'device_mode'").get();
+    const isBackofficeServerMode = String(devModeRow?.value || '').toLowerCase() === 'server';
+    if (!isBackofficeServerMode) {
+      const localOpenRow: any = db.prepare(`
+        SELECT id, remote_id, branch_id, terminal_id
+        FROM sessions
+        WHERE (terminal_id = ? OR terminal_id IS NULL) AND UPPER(status) = 'OPEN'
         ORDER BY id DESC LIMIT 1
       `).get(currentTermId);
-      await pool.query(`
-        UPDATE novafreshmart_terminal_shifts
-        SET status = 'closed', closed_at = COALESCE(closed_at, ?)
-        WHERE terminal_id = ? AND LOWER(status) = 'open'
-      `, [latestClosed?.closed_at || getSriLankaNowString(), currentTermId]);
-    } else {
-      const activeRemoteId = localOpenRow.remote_id || `SH-${localOpenRow.branch_id || branchId}-${localOpenRow.terminal_id || currentTermId}-${localOpenRow.id}`;
-      await pool.query(`
-        UPDATE novafreshmart_terminal_shifts
-        SET status = 'closed', closed_at = COALESCE(closed_at, ?)
-        WHERE terminal_id = ? AND LOWER(status) = 'open' AND id != ?
-      `, [getSriLankaNowString(), currentTermId, activeRemoteId]);
+      if (!localOpenRow) {
+        const latestClosed: any = db.prepare(`
+          SELECT id, remote_id, closed_at FROM sessions
+          WHERE (terminal_id = ? OR terminal_id IS NULL) AND UPPER(status) = 'CLOSED' AND closed_at IS NOT NULL
+          ORDER BY id DESC LIMIT 1
+        `).get(currentTermId);
+        if (latestClosed?.closed_at) {
+          const closedRemoteId = latestClosed.remote_id || `SH-${branchId}-${currentTermId}-${latestClosed.id}`;
+          await pool.query(`
+            UPDATE novafreshmart_terminal_shifts
+            SET status = 'closed', closed_at = COALESCE(closed_at, ?)
+            WHERE terminal_id = ? AND LOWER(status) = 'open' AND (id = ? OR opened_at <= ?)
+          `, [latestClosed.closed_at, currentTermId, closedRemoteId, latestClosed.closed_at]);
+        }
+      } else {
+        const activeRemoteId = localOpenRow.remote_id || `SH-${localOpenRow.branch_id || branchId}-${localOpenRow.terminal_id || currentTermId}-${localOpenRow.id}`;
+        await pool.query(`
+          UPDATE novafreshmart_terminal_shifts
+          SET status = 'closed', closed_at = COALESCE(closed_at, ?)
+          WHERE terminal_id = ? AND LOWER(status) = 'open' AND id != ?
+        `, [getSriLankaNowString(), currentTermId, activeRemoteId]);
+      }
     }
   } catch (sessErr) {
     console.warn('[Sync] Could not push sessions to remote:', sessErr);
@@ -2196,18 +2228,11 @@ export async function pullLatestData(db: Database.Database) {
         WHERE id = ?
       `);
 
-      const validRemoteIds = new Set(remoteShifts.map((s: any) => s.id));
       const seenOpenTerminal = new Set<string>();
+      const devModePullRow: any = db.prepare("SELECT value FROM settings WHERE key = 'device_mode'").get();
+      const isBackofficePullServer = String(devModePullRow?.value || '').toLowerCase() === 'server';
 
       db.transaction(() => {
-        // Purge local sessions whose remote shift was deleted
-        const localRemoteSessions: any[] = db.prepare("SELECT id, remote_id FROM sessions WHERE remote_id LIKE 'SH-%'").all();
-        for (const ls of localRemoteSessions) {
-          if (!validRemoteIds.has(ls.remote_id)) {
-            db.prepare('DELETE FROM sessions WHERE id = ?').run(ls.id);
-          }
-        }
-
         for (const s of remoteShifts) {
           let isOpen = (s.status || '').toLowerCase() === 'open' && !s.closed_at;
           if (isOpen) {
@@ -2218,11 +2243,15 @@ export async function pullLatestData(db: Database.Database) {
             }
           }
 
-          // Authority protection: Local terminal is the master of its own day session.
-          // Remote pull must NEVER resurrect or force an open session onto this terminal if currently closed.
-          if (s.terminal_id === config.current_terminal_id) {
-            const localOpen: any = db.prepare("SELECT id FROM sessions WHERE terminal_id = ? AND (status = 'OPEN' OR status = 'open')").get(config.current_terminal_id);
-            if (!localOpen) {
+          // Authority protection: If this POS terminal itself already closed this shift (or a newer one),
+          // remote pull must never re-open it locally; Backoffice/server devices accept the cloud open state.
+          if (s.terminal_id === config.current_terminal_id && !isBackofficePullServer) {
+            const localClosedMatch: any = db.prepare(`
+              SELECT id FROM sessions
+              WHERE terminal_id = ? AND UPPER(status) = 'CLOSED' AND (remote_id = ? OR (closed_at IS NOT NULL AND closed_at >= ?))
+              LIMIT 1
+            `).get(config.current_terminal_id, s.id, typeof s.opened_at === 'string' ? s.opened_at.replace('T', ' ').slice(0, 19) : '');
+            if (localClosedMatch) {
               isOpen = false;
             }
           }
@@ -3754,8 +3783,8 @@ export async function getBackofficeOverview(db: Database.Database) {
           branch_id,
           COUNT(*) as total_orders,
           SUM(total) as gross_revenue,
-          COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' THEN total WHEN cash_paid != 0 THEN (cash_paid - COALESCE(change_returned, 0)) ELSE 0 END), 0) as total_cash,
-          COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' THEN total ELSE card_paid END), 0) as total_card
+          COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' AND COALESCE(card_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total WHEN cash_paid != 0 THEN CASE WHEN (COALESCE(cash_paid, 0) + COALESCE(card_paid, 0) + COALESCE(other_paid, 0)) > (total + 0.01) THEN (cash_paid - COALESCE(change_returned, 0)) ELSE cash_paid END ELSE 0 END), 0) as total_cash,
+          COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' AND COALESCE(cash_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total ELSE COALESCE(card_paid, 0) END), 0) as total_card
         FROM novafreshmart_sales
         WHERE DATE(created_at) = CURDATE()
         GROUP BY branch_id
@@ -3768,8 +3797,8 @@ export async function getBackofficeOverview(db: Database.Database) {
             terminal_id,
             COUNT(*) as total_orders,
             SUM(total) as gross_revenue,
-            COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' THEN total WHEN cash_paid != 0 THEN (cash_paid - COALESCE(change_returned, 0)) ELSE 0 END), 0) as total_cash,
-            COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' THEN total ELSE card_paid END), 0) as total_card
+            COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' AND COALESCE(card_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total WHEN cash_paid != 0 THEN CASE WHEN (COALESCE(cash_paid, 0) + COALESCE(card_paid, 0) + COALESCE(other_paid, 0)) > (total + 0.01) THEN (cash_paid - COALESCE(change_returned, 0)) ELSE cash_paid END ELSE 0 END), 0) as total_cash,
+            COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' AND COALESCE(cash_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total ELSE COALESCE(card_paid, 0) END), 0) as total_card
           FROM novafreshmart_sales
           WHERE DATE(created_at) = CURDATE()
           GROUP BY branch_id, terminal_id
@@ -3806,9 +3835,9 @@ export async function getBackofficeOverview(db: Database.Database) {
             terminal_id,
             COUNT(*) as bill_count,
             COALESCE(SUM(total), 0) as shift_revenue,
-            COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' THEN total WHEN cash_paid != 0 THEN (cash_paid - COALESCE(change_returned, 0)) ELSE 0 END), 0) as shift_cash,
-            COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' THEN total ELSE card_paid END), 0) as shift_card,
-            COALESCE(SUM(CASE WHEN UPPER(payment_method) NOT IN ('CASH', 'CARD') THEN total ELSE other_paid END), 0) as shift_other
+            COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' AND COALESCE(card_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total WHEN cash_paid != 0 THEN CASE WHEN (COALESCE(cash_paid, 0) + COALESCE(card_paid, 0) + COALESCE(other_paid, 0)) > (total + 0.01) THEN (cash_paid - COALESCE(change_returned, 0)) ELSE cash_paid END ELSE 0 END), 0) as shift_cash,
+            COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' AND COALESCE(cash_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total ELSE COALESCE(card_paid, 0) END), 0) as shift_card,
+            COALESCE(SUM(CASE WHEN UPPER(payment_method) NOT IN ('CASH', 'CARD') AND UPPER(payment_method) NOT LIKE 'SPLIT%' AND COALESCE(cash_paid, 0) = 0 AND COALESCE(card_paid, 0) = 0 THEN total ELSE COALESCE(other_paid, 0) END), 0) as shift_other
           FROM novafreshmart_sales
           GROUP BY shift_id, terminal_id
         `);
@@ -3883,7 +3912,22 @@ export async function getBackofficeOverview(db: Database.Database) {
       if (localActiveSession) {
         const existingIdx = shifts.findIndex((s: any) => s.terminal_id === config.current_terminal_id && (s.status === 'open' || !s.closed_at));
         if (existingIdx === -1) {
-          const localExp = Number(localActiveSession.opening_cash || 0) + Number(localActiveSession.cash_sales || 0) + Number(localActiveSession.cash_in || 0) - Number(localActiveSession.cash_out || 0);
+          let localBillsCount = 0;
+          let localTotalSales = Number(localActiveSession.total_sales || 0);
+          let localCashSales = Number(localActiveSession.cash_sales || 0);
+          try {
+            const lsAgg: any = db.prepare(`
+              SELECT COUNT(*) as cnt, COALESCE(SUM(total), 0) as tot,
+                COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' AND COALESCE(card_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total WHEN cash_paid != 0 THEN CASE WHEN (COALESCE(cash_paid, 0) + COALESCE(card_paid, 0) + COALESCE(other_paid, 0)) > (total + 0.01) THEN (cash_paid - COALESCE(change_returned, 0)) ELSE cash_paid END ELSE 0 END), 0) as cash
+              FROM invoices WHERE session_id = ?
+            `).get(localActiveSession.id);
+            localBillsCount = Number(lsAgg?.cnt || 0);
+            if (localBillsCount > 0) {
+              localTotalSales = Number(lsAgg.tot || 0);
+              localCashSales = Number(lsAgg.cash || 0);
+            }
+          } catch (_) {}
+          const localExp = Number(localActiveSession.opening_cash || 0) + localCashSales + Number(localActiveSession.cash_in || 0) - Number(localActiveSession.cash_out || 0);
           shifts.unshift({
             id: `SH-${localActiveSession.branch_id || config.current_branch_id || 'BR-MAIN'}-${config.current_terminal_id}-${localActiveSession.id}`,
             branch_id: localActiveSession.branch_id || config.current_branch_id || 'BR-MAIN',
@@ -3892,14 +3936,14 @@ export async function getBackofficeOverview(db: Database.Database) {
             opened_at: localActiveSession.opened_at,
             closed_at: null,
             opening_cash: localActiveSession.opening_cash,
-            cash_sales: localActiveSession.cash_sales || 0,
+            cash_sales: localCashSales,
             card_sales: localActiveSession.card_sales || 0,
             other_sales: localActiveSession.other_sales || 0,
             cash_in: localActiveSession.cash_in || 0,
             cash_out: localActiveSession.cash_out || 0,
             expected_cash: localExp,
-            total_sales: localActiveSession.total_sales,
-            bill_count: 0,
+            total_sales: localTotalSales,
+            bill_count: localBillsCount,
             status: 'open'
           });
         }

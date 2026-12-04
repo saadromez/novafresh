@@ -666,17 +666,19 @@ export default function BranchTerminalBackoffice({ currentUser }: any) {
                 const isCurrent = config.current_terminal_id === term.id;
                 const activeShift = overview.shifts?.find((s: any) => {
                   if (!s) return false;
-                  const sTerm = (s.terminal_id || '').toLowerCase();
-                  const tId = (term.id || '').toLowerCase();
-                  const matchId = sTerm === tId || (sTerm.replace(/\D/g, '') && sTerm.replace(/\D/g, '') === tId.replace(/\D/g, ''));
+                  const sTerm = (s.terminal_id || '').trim().toLowerCase();
+                  const tId = (term.id || '').trim().toLowerCase();
+                  const matchBranch = !s.branch_id || !term.branch_id || Number(s.branch_id) === Number(term.branch_id);
+                  const matchId = Boolean(sTerm && tId && sTerm === tId && matchBranch);
                   const isOpen = (s.status || '').toLowerCase() === 'open' && !s.closed_at;
                   return matchId && isOpen;
                 });
                 const lastShift = overview.shifts?.find((s: any) => {
                   if (!s) return false;
-                  const sTerm = (s.terminal_id || '').toLowerCase();
-                  const tId = (term.id || '').toLowerCase();
-                  const matchId = sTerm === tId || (sTerm.replace(/\D/g, '') && sTerm.replace(/\D/g, '') === tId.replace(/\D/g, ''));
+                  const sTerm = (s.terminal_id || '').trim().toLowerCase();
+                  const tId = (term.id || '').trim().toLowerCase();
+                  const matchBranch = !s.branch_id || !term.branch_id || Number(s.branch_id) === Number(term.branch_id);
+                  const matchId = Boolean(sTerm && tId && sTerm === tId && matchBranch);
                   const isClosed = (s.status || '').toLowerCase() === 'closed' || s.closed_at;
                   return matchId && isClosed;
                 });
@@ -1813,6 +1815,20 @@ export default function BranchTerminalBackoffice({ currentUser }: any) {
                 <span>Payment Method:</span>
                 <span>{selectedInvoiceForReceipt.payment_method}</span>
               </div>
+              {(() => {
+                const c = Number(selectedInvoiceForReceipt.cash_paid || 0);
+                const k = Number(selectedInvoiceForReceipt.card_paid || 0);
+                const o = Number(selectedInvoiceForReceipt.other_paid || 0);
+                const multi = [c > 0, k > 0, o > 0].filter(Boolean).length > 1;
+                if (!multi && !(selectedInvoiceForReceipt.payment_method || '').toLowerCase().includes('split')) return null;
+                return (
+                  <div className="pl-2 space-y-0.5 text-[10px] font-semibold text-slate-500 border-l-2 border-purple-300">
+                    {c > 0 && <div className="flex justify-between"><span>Cash Paid:</span><span>Rs. {c.toFixed(2)}</span></div>}
+                    {k > 0 && <div className="flex justify-between"><span>Card Paid:</span><span>Rs. {k.toFixed(2)}</span></div>}
+                    {o > 0 && <div className="flex justify-between"><span>Other Paid:</span><span>Rs. {o.toFixed(2)}</span></div>}
+                  </div>
+                );
+              })()}
               <div className="border-t border-slate-200 pt-2 flex justify-between font-black text-sm text-emerald-800">
                 <span>Total Amount:</span>
                 <span>Rs. {Number(selectedInvoiceForReceipt.total || 0).toFixed(2)}</span>

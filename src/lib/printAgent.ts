@@ -47,6 +47,10 @@ export interface PrintReceiptPayload {
   logoUrl?: string;
   logoBase64?: string;
   barcodeData?: string;
+  payments?: {
+    method: string;
+    amount: number;
+  }[];
   items: {
     name: string;
     qty: number;

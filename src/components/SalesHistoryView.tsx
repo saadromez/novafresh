@@ -400,19 +400,55 @@ export default function SalesHistoryView({ currentUser, onClose }: any) {
     }
   };
 
+  const formatPaymentDisplay = (inv: any) => {
+    const cPaid = Number(inv?.cash_paid || 0);
+    const cdPaid = Number(inv?.card_paid || 0);
+    const oPaid = Number(inv?.other_paid || 0);
+    const rawPm = String(inv?.payment_method || 'Cash').trim();
+    const upperPm = rawPm.toUpperCase();
+    const parts: { method: string; amount: number }[] = [];
+    if (cPaid > 0) parts.push({ method: 'Cash', amount: cPaid });
+    if (cdPaid > 0) parts.push({ method: 'Card', amount: cdPaid });
+    if (oPaid > 0) {
+      const otherLabel = upperPm.includes('BANK') ? 'Bank' : upperPm.includes('CREDIT') ? 'Credit' : upperPm.includes('VOUCHER') ? 'Voucher' : 'Other';
+      parts.push({ method: otherLabel, amount: oPaid });
+    }
+    const isSplit = parts.length > 1 || upperPm.includes('SPLIT');
+    const label = parts.length > 1
+      ? `Split (${parts.map(p => p.method).join(' + ')})`
+      : (parts.length === 1 && !upperPm.includes('SPLIT') ? rawPm : (parts.length === 1 ? parts[0].method : rawPm));
+    return { label, parts, isSplit, cPaid, cdPaid, oPaid };
+  };
+
   const handlePrint = (inv: any) => {
     let items = [];
     try {
       items = typeof inv.items === 'string' ? JSON.parse(inv.items || '[]') : (inv.items || []);
     } catch (e) {}
-    
+
+    const pmInfo = formatPaymentDisplay(inv);
+    const upperPm = String(inv?.payment_method || '').toUpperCase();
+    const splitObj = pmInfo.parts.length > 0 ? {
+      cash: pmInfo.cPaid,
+      card: pmInfo.cdPaid,
+      bank: pmInfo.oPaid > 0 && upperPm.includes('BANK') ? pmInfo.oPaid : 0,
+      credit: pmInfo.oPaid > 0 && upperPm.includes('CREDIT') ? pmInfo.oPaid : 0,
+      voucher: pmInfo.oPaid > 0 && upperPm.includes('VOUCHER') ? pmInfo.oPaid : 0,
+      other: pmInfo.oPaid > 0 && !/BANK|CREDIT|VOUCHER/i.test(upperPm) ? pmInfo.oPaid : 0
+    } : null;
+
     setReceiptData({
       invoiceNo: inv.invoice_no || inv.remote_id || `INV-${inv.id}`,
       total: inv.total,
       subtotal: inv.subtotal || (inv.total + (inv.discount || 0)),
       discount: inv.discount || 0,
-      method: inv.payment_method,
-      payment_method: inv.payment_method,
+      method: pmInfo.label,
+      payment_method: pmInfo.label,
+      cash_paid: pmInfo.cPaid,
+      card_paid: pmInfo.cdPaid,
+      other_paid: pmInfo.oPaid,
+      split: pmInfo.isSplit ? splitObj : null,
+      payments: pmInfo.parts,
       change: inv.change_returned || 0,
       items,
       createdAt: inv.created_at,
@@ -666,7 +702,25 @@ export default function SalesHistoryView({ currentUser, onClose }: any) {
                     {inv.cashier || 'Cashier'}
                   </td>
                   <td className="px-5 py-3.5">
-                    <span className="bg-gray-100 text-gray-600 px-2.5 py-0.5 rounded-full text-[11px] font-bold">{inv.payment_method}</span>
+                    {(() => {
+                      const pmInfo = formatPaymentDisplay(inv);
+                      return (
+                        <div className="flex flex-col gap-0.5">
+                          <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold w-fit ${
+                            pmInfo.isSplit
+                              ? 'bg-purple-100 text-purple-800 border border-purple-200'
+                              : 'bg-gray-100 text-gray-600'
+                          }`}>
+                            {pmInfo.label}
+                          </span>
+                          {pmInfo.isSplit && pmInfo.parts.length > 0 && (
+                            <span className="text-[10px] text-slate-500 font-mono">
+                              {pmInfo.parts.map(p => `${p.method}: Rs.${p.amount.toFixed(0)}`).join(' • ')}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </td>
                   <td className="px-5 py-3.5 font-black text-right font-mono text-slate-900">Rs. {(inv.total || 0).toLocaleString()}</td>
                   <td className="px-5 py-3.5 text-center">
@@ -728,7 +782,12 @@ export default function SalesHistoryView({ currentUser, onClose }: any) {
                   discount: receiptData.discount,
                   branch: receiptData.branch,
                   terminal: receiptData.terminal,
-                  cashier: receiptData.cashier
+                  cashier: receiptData.cashier,
+                  cash_paid: receiptData.cash_paid,
+                  card_paid: receiptData.card_paid,
+                  other_paid: receiptData.other_paid,
+                  change: receiptData.change,
+                  split: receiptData.split
                 }} 
                 items={receiptData.items} 
                 paymentMethod={receiptData.method} 
@@ -741,6 +800,9 @@ export default function SalesHistoryView({ currentUser, onClose }: any) {
               <button onClick={async () => {
                 const isUp = await isAgentRunning();
                 if (isUp) {
+                  const cashGivenAmt = Number(receiptData.cash_paid || 0) > 0
+                    ? Number(receiptData.cash_paid) + Number(receiptData.change || 0)
+                    : (String(receiptData.method || '').toLowerCase() === 'cash' ? Number(receiptData.total || 0) + Number(receiptData.change || 0) : 0);
                   const payload = {
                     saleType: receiptData.sale_type?.toLowerCase() || 'sale', 
                     invoiceNo: receiptData.invoiceNo,
@@ -748,19 +810,23 @@ export default function SalesHistoryView({ currentUser, onClose }: any) {
                     storeAddress: settings.tagline || '',
                     storePhone: settings.phone || '',
                     customerName: receiptData.customer?.name || 'Walk-in',
-                    cashier: currentUser?.username || 'Admin',
+                    cashier: receiptData.cashier || currentUser?.username || 'Admin',
                     paymentMethod: receiptData.method || 'Cash',
                     createdAt: formatReceiptDate(receiptData.createdAt || receiptData.date || new Date()),
                     subtotal: Number(receiptData.subtotal || 0),
                     discount: Number(receiptData.discount || 0),
                     tax: 0,
                     total: Number(receiptData.total || 0),
-                    paid: receiptData.method === 'Cash' ? Number(receiptData.total || 0) + Number(receiptData.change || 0) : Number(receiptData.total || 0),
+                    paid: receiptData.payments && receiptData.payments.length > 0
+                      ? receiptData.payments.reduce((s: number, p: any) => s + Number(p.amount || 0), 0) + Number(receiptData.change || 0)
+                      : (receiptData.method === 'Cash' ? Number(receiptData.total || 0) + Number(receiptData.change || 0) : Number(receiptData.total || 0)),
+                    cashGiven: cashGivenAmt,
                     change: Number(receiptData.change || 0),
                     balance: 0, 
                     footerText: settings.footerMsg || 'Thank you for shopping with us!',
                     logoUrl: settings.invoiceLogo,
                     barcodeData: receiptData.invoiceNo,
+                    payments: receiptData.payments || [],
                     items: (receiptData.items || []).map((i: any) => ({
                       name: (i.product_name || i.name || 'Item') + (i.size ? ' (' + i.size + ')' : ''),
                       qty: Number(i.quantity || 1),
@@ -800,7 +866,12 @@ export default function SalesHistoryView({ currentUser, onClose }: any) {
               created_at: receiptData.createdAt, 
               total: receiptData.total, 
               subtotal: receiptData.subtotal, 
-              discount: receiptData.discount
+              discount: receiptData.discount,
+              cash_paid: receiptData.cash_paid,
+              card_paid: receiptData.card_paid,
+              other_paid: receiptData.other_paid,
+              change: receiptData.change,
+              split: receiptData.split
             }} 
             items={receiptData.items} 
             paymentMethod={receiptData.method} 

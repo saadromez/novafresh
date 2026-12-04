@@ -1684,6 +1684,26 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
     setPrintStatus('printing');
     setPrintError('');
 
+    const splitObj = data.split;
+    const paymentsList: { method: string; amount: number }[] = [];
+    if (splitObj && typeof splitObj === 'object') {
+      if (Number(splitObj.cash || 0) > 0) paymentsList.push({ method: 'Cash', amount: Number(splitObj.cash) });
+      if (Number(splitObj.card || 0) > 0) paymentsList.push({ method: 'Card', amount: Number(splitObj.card) });
+      if (Number(splitObj.bank || 0) > 0) paymentsList.push({ method: 'Bank', amount: Number(splitObj.bank) });
+      if (Number(splitObj.voucher || 0) > 0) paymentsList.push({ method: 'Voucher', amount: Number(splitObj.voucher) });
+      if (Number(splitObj.credit || 0) > 0) paymentsList.push({ method: 'Credit', amount: Number(splitObj.credit) });
+      if (Number(splitObj.pointsDiscount || 0) > 0) paymentsList.push({ method: 'Points', amount: Number(splitObj.pointsDiscount) });
+    }
+    const changeAmt = Number(data.change || 0);
+    const hasCashSplit = splitObj && Number(splitObj.cash || 0) > 0;
+    const isPureCash = String(data.method || '').toLowerCase() === 'cash';
+    const cashGivenVal = hasCashSplit
+      ? Number(splitObj.cash) + changeAmt
+      : (isPureCash ? Number(data.total || 0) + changeAmt : 0);
+    const totalPaidVal = paymentsList.length > 0
+      ? paymentsList.reduce((sum, p) => sum + p.amount, 0) + changeAmt
+      : (isPureCash ? Number(data.total || 0) + changeAmt : Number(data.total || 0));
+
     const payload = {
       invoiceNo: String(data.invoiceNo),
       storeName: settings.storeName || 'Nova FreshMart',
@@ -1699,15 +1719,16 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
       discount: Number(data.discount || 0),
       tax: 0,
       total: Number(data.total || 0),
-      paid: data.method === 'Cash' ? Number(data.total || 0) + Number(data.change || 0) : Number(data.total || 0),
-      cashGiven: data.method === 'Cash' ? Number(data.total || 0) + Number(data.change || 0) : 0,
-      change: Number(data.change || 0),
+      paid: totalPaidVal,
+      cashGiven: cashGivenVal,
+      change: changeAmt,
       balance: 0,
       headerText: '',
       footerText: settings.footerMsg || 'Thank you for shopping at Nova FreshMart!',
       logoUrl: settings.invoiceLogo || '',
       barcodeData: String(data.invoiceNo),
       saleType: data.saleType || 'sale',
+      payments: paymentsList,
       items: (data.items || []).map((i: any) => ({
         name: i.name || 'Item',
         qty: Number(i.quantity || 1),
@@ -1785,6 +1806,16 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
         total = itemsSubtotal;
       }
 
+      const computedOtherPaid = split
+        ? (Number(split.bank || 0) + Number(split.credit || 0) + Number(split.voucher || 0))
+        : (method !== 'Cash' && method !== 'Card' ? total : 0);
+      const computedCashPaid = split
+        ? Number(split.cash || 0)
+        : (method === 'Cash' ? total + change : 0);
+      const computedCardPaid = split
+        ? Number(split.card || 0)
+        : (method === 'Card' ? total : 0);
+
       // @ts-ignore
       const invoiceId = await window.db.checkout({
         items: itemsSnapshot,
@@ -1800,9 +1831,9 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
         claimedPoints: checkoutData?.claimedPoints || activeCustomer?.claimed_points_this_tx || 0,
         pricingType,
         orderType: 'retail',
-        cashPaid: split ? split.cash : (method === 'Cash' ? total + change : 0),
-        cardPaid: split ? split.card : (method === 'Card' ? total : 0),
-        otherPaid: split ? (split.bank || split.credit || split.voucher) : (method !== 'Cash' && method !== 'Card' ? total : 0),
+        cashPaid: computedCashPaid,
+        cardPaid: computedCardPaid,
+        otherPaid: computedOtherPaid,
         changeReturned: change,
         balanceDue: 0,
         cashier: activeCashier?.username || currentUser?.username || 'Cashier'
@@ -1830,7 +1861,7 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
         discount: itemsDiscount,
         tax: 0,
         total,
-        paid: method === 'Cash' ? total + change : total,
+        paid: split ? (computedCashPaid + computedCardPaid + computedOtherPaid + change) : (method === 'Cash' ? total + change : total),
         change,
         balance: 0,
         split,

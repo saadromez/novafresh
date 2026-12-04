@@ -204,19 +204,37 @@ export function Invoice({ sale = {}, items = [], paymentMethod, amountPaid, sett
 
       {/* Payments */}
       <div style={{ fontWeight: 'bold' }}>
-        {isRefund ? (
-          <Row left="REFUNDED VIA:" right={safePaymentMethod.toUpperCase()} bold />
-        ) : sale?.split ? (
-          <>
-            {sale.split.cash > 0 && <Row left="CASH:" right={(sale.split.cash || 0).toFixed(0)} />}
-            {sale.split.card > 0 && <Row left="CARD:" right={(sale.split.card || 0).toFixed(0)} />}
-            {sale.split.bank > 0 && <Row left="BANK:" right={(sale.split.bank || 0).toFixed(0)} />}
-            {sale.split.credit > 0 && <Row left="CREDIT:" right={(sale.split.credit || 0).toFixed(0)} />}
-            {sale.split.voucher > 0 && <Row left="VOUCHER:" right={(sale.split.voucher || 0).toFixed(0)} />}
-          </>
-        ) : (
-          <Row left={`${safePaymentMethod.toUpperCase()}:`} right={safeAmountPaid.toFixed(2)} />
-        )}
+        {(() => {
+          if (isRefund) {
+            return <Row left="REFUNDED VIA:" right={safePaymentMethod.toUpperCase()} bold />;
+          }
+          const rawSplit = sale?.split;
+          const dbCash = Number(sale?.cash_paid || 0);
+          const dbCard = Number(sale?.card_paid || 0);
+          const dbOther = Number(sale?.other_paid || 0);
+          const hasDbMulti = [dbCash > 0, dbCard > 0, dbOther > 0].filter(Boolean).length > 1 || safePaymentMethod.toUpperCase().includes('SPLIT');
+          const effSplit = rawSplit || (hasDbMulti ? {
+            cash: dbCash,
+            card: dbCard,
+            bank: dbOther > 0 && safePaymentMethod.toUpperCase().includes('BANK') ? dbOther : 0,
+            credit: dbOther > 0 && safePaymentMethod.toUpperCase().includes('CREDIT') ? dbOther : 0,
+            voucher: dbOther > 0 && safePaymentMethod.toUpperCase().includes('VOUCHER') ? dbOther : 0,
+            other: dbOther > 0 && !/BANK|CREDIT|VOUCHER/i.test(safePaymentMethod) ? dbOther : 0
+          } : null);
+
+          if (effSplit) {
+            const rows: JSX.Element[] = [];
+            if (Number(effSplit.cash || 0) > 0) rows.push(<Row key="cash" left="CASH:" right={Number(effSplit.cash).toFixed(2)} />);
+            if (Number(effSplit.card || 0) > 0) rows.push(<Row key="card" left="CARD:" right={Number(effSplit.card).toFixed(2)} />);
+            if (Number(effSplit.bank || 0) > 0) rows.push(<Row key="bank" left="BANK:" right={Number(effSplit.bank).toFixed(2)} />);
+            if (Number(effSplit.credit || 0) > 0) rows.push(<Row key="credit" left="CREDIT:" right={Number(effSplit.credit).toFixed(2)} />);
+            if (Number(effSplit.voucher || 0) > 0) rows.push(<Row key="voucher" left="VOUCHER:" right={Number(effSplit.voucher).toFixed(2)} />);
+            if (Number((effSplit as any).other || 0) > 0) rows.push(<Row key="other" left="OTHER:" right={Number((effSplit as any).other).toFixed(2)} />);
+            if (Number(effSplit.pointsDiscount || 0) > 0) rows.push(<Row key="pts" left="POINTS:" right={Number(effSplit.pointsDiscount).toFixed(2)} />);
+            if (rows.length > 0) return <>{rows}</>;
+          }
+          return <Row left={`${safePaymentMethod.toUpperCase()}:`} right={safeAmountPaid.toFixed(2)} />;
+        })()}
         {!isRefund && change > 0.001 && <Row left={t.changeText} right={change.toFixed(2)} bold />}
         {!isRefund && balance > 0.001 && <Row left={t.balance} right={balance.toFixed(2)} bold />}
       </div>
