@@ -35,7 +35,7 @@ if (!fs.existsSync(dbPath)) {
 }
 let db = new Database(dbPath, { verbose: console.log })
 
-import { initLocalSchema, startAutoSync, runFullSync, getTerminalConfig, setTerminalConfig, createBranch, createTerminal, updateTerminal, deleteTerminal, getBackofficeOverview, logTerminalActivity, pushUnsyncedData, pullLatestData, pullEmployeesOnly, getRecentSyncLogs } from './syncService'
+import { initLocalSchema, startAutoSync, runFullSync, getTerminalConfig, setTerminalConfig, createBranch, createTerminal, updateTerminal, deleteTerminal, getBackofficeOverview, logTerminalActivity, pushUnsyncedData, pullLatestData, pullEmployeesOnly, getRecentSyncLogs, recoverMissingShiftsFromSales } from './syncService'
 import { getRemoteStatus, getRemotePool, checkRemoteConnection } from './remoteDb'
 import { getSriLankaNowString, toSriLankaYMD } from './dateUtils'
 import { initErrorLogger, recordAppError, getAppErrorLogs, clearAppErrorLogs, getLogFilePath, verifyDevPassword } from './errorLogger'
@@ -2804,8 +2804,18 @@ ipcMain.handle('get-all-sessions', async (_, filter?: { startDate?: string; endD
         }
         remoteSql += " ORDER BY opened_at DESC LIMIT " + limit;
 
-        const [remoteShifts]: any = await pool.query(remoteSql, rParams);
-        if (Array.isArray(remoteShifts) && remoteShifts.length > 0) {
+        const [rawRemoteShifts]: any = await pool.query(remoteSql, rParams);
+        const remoteShifts: any[] = Array.isArray(rawRemoteShifts) ? [...rawRemoteShifts] : [];
+        const recoveredRemoteShifts = await recoverMissingShiftsFromSales(pool, remoteShifts, {
+          terminalId: filter?.terminalId,
+          startDate: filter?.startDate,
+          endDate: filter?.endDate
+        });
+        if (recoveredRemoteShifts.length > 0) {
+          remoteShifts.push(...recoveredRemoteShifts);
+          remoteShifts.sort((a: any, b: any) => String(b.opened_at || '').localeCompare(String(a.opened_at || '')));
+        }
+        if (remoteShifts.length > 0) {
           // Enrich remote shifts with live sales and cash movements from MariaDB
           const shiftSalesMap = new Map<string, { count: number; revenue: number; cash: number; card: number; other: number }>();
           const shiftTxMap = new Map<string, { cash_in: number; cash_out: number }>();
@@ -3195,11 +3205,35 @@ ipcMain.handle('force-reset-terminal-session', async (_, customTerminalId) => {
     const isOnline = await checkRemoteConnection();
     if (isOnline) {
       const pool = getRemotePool();
-      await pool.query(`
+      const [updReset]: any = await pool.query(`
         UPDATE novafreshmart_terminal_shifts 
         SET status = 'closed', closed_at = CURRENT_TIMESTAMP 
         WHERE terminal_id = ? AND (status = 'open' OR status = 'OPEN')
       `, [terminalId]);
+
+      if (!updReset || Number(updReset.affectedRows || 0) === 0) {
+        const [existingTermShifts]: any = await pool.query(
+          'SELECT id, terminal_id, opened_at, status, closed_at FROM novafreshmart_terminal_shifts WHERE terminal_id = ? ORDER BY opened_at DESC LIMIT 20',
+          [terminalId]
+        );
+        const recOpen = (await recoverMissingShiftsFromSales(pool, existingTermShifts || [], { terminalId }))
+          .filter((r: any) => (r.status || '').toLowerCase() === 'open');
+        const nowCloseStr = getSriLankaNowString();
+        for (const r of recOpen) {
+          await pool.query(`
+            INSERT INTO novafreshmart_terminal_shifts (
+              id, branch_id, terminal_id, username, opened_at, closed_at,
+              opening_cash, expected_cash, closing_cash,
+              cash_sales, card_sales, other_sales, total_sales, status
+            ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?, 'closed')
+            ON DUPLICATE KEY UPDATE status = 'closed', closed_at = VALUES(closed_at)
+          `, [
+            r.id, r.branch_id || config.current_branch_id || 'BR-MAIN', terminalId, r.username || 'Cashier',
+            r.opened_at || nowCloseStr, nowCloseStr, Number(r.expected_cash || 0),
+            Number(r.cash_sales || 0), Number(r.card_sales || 0), Number(r.other_sales || 0), Number(r.total_sales || 0)
+          ]);
+        }
+      }
     }
   } catch (_) {}
 
@@ -3280,6 +3314,13 @@ ipcMain.handle('get-session-details', async (_, sessionIdArg) => {
           );
           if (Array.isArray(remoteShifts) && remoteShifts.length > 0) {
             session = remoteShifts[0];
+          } else {
+            const recoveredList = await recoverMissingShiftsFromSales(pool, [], { terminalId: argTerminalId || undefined });
+            const matchedRec = recoveredList.find((r: any) => {
+              const rSuffix = String(r.id || '').split('-').pop();
+              return r.id === lookupKey || r.id === rawId || (numericId != null && Number(rSuffix) === Number(numericId));
+            });
+            if (matchedRec) session = matchedRec;
           }
         }
 
@@ -3818,6 +3859,17 @@ ipcMain.handle('checkout', async (_, {
         saleType || 'SALE', parentInvoiceId ? String(parentInvoiceId) : null
       ]);
 
+      if (resolvedSessionId) {
+        try {
+          const stubShiftId = `SH-${branchId}-${terminalId}-${resolvedSessionId}`;
+          await pool.query(`
+            INSERT IGNORE INTO novafreshmart_terminal_shifts (
+              id, branch_id, terminal_id, username, opened_at, status
+            ) VALUES (?, ?, ?, ?, ?, 'open')
+          `, [stubShiftId, branchId, terminalId, cashier || 'Cashier', nowStr]);
+        } catch (_) {}
+      }
+
       // 2. Insert items into novafreshmart_sale_items, update remote products stock, and insert ledger rows
       for (const item of cartItems) {
         if (!item.id || item.id <= 0) continue;
@@ -4286,8 +4338,8 @@ ipcMain.handle('get-terminal-details', async (_, terminalId) => {
           };
         }
 
-        // 3. Latest shifts
-        const [latestShifts]: any = await pool.query(`
+        // 3. Latest shifts (plus any unpushed shifts recovered from synced novafreshmart_sales)
+        const [rawLatestShifts]: any = await pool.query(`
           SELECT s.*, b.name as branch_name, t.name as terminal_name
           FROM novafreshmart_terminal_shifts s
           LEFT JOIN novafreshmart_branches b ON s.branch_id = b.id
@@ -4295,6 +4347,22 @@ ipcMain.handle('get-terminal-details', async (_, terminalId) => {
           WHERE s.terminal_id = ?
           ORDER BY s.opened_at DESC LIMIT 20
         `, [terminalId]);
+        const latestShifts: any[] = Array.isArray(rawLatestShifts) ? [...rawLatestShifts] : [];
+        const recTermShifts = await recoverMissingShiftsFromSales(pool, latestShifts, { terminalId });
+        if (recTermShifts.length > 0) {
+          latestShifts.push(...recTermShifts);
+          latestShifts.sort((a: any, b: any) => String(b.opened_at || '').localeCompare(String(a.opened_at || '')));
+        }
+
+        if (!activeSession) {
+          const recOpen = recTermShifts.find((r: any) => (r.status || '').toLowerCase() === 'open' && !r.closed_at);
+          if (recOpen) {
+            activeSession = {
+              ...recOpen,
+              is_online_live: true
+            };
+          }
+        }
 
         if (!activeSession) {
           // Only close a local open session if remote explicitly shows that exact shift was closed;
@@ -4306,7 +4374,7 @@ ipcMain.handle('get-terminal-details', async (_, terminalId) => {
               ORDER BY id DESC LIMIT 1
             `).get(terminalId);
             if (localOpen) {
-              const matchingClosed = Array.isArray(latestShifts) && latestShifts.find((rs: any) =>
+              const matchingClosed = latestShifts.find((rs: any) =>
                 (rs.id === localOpen.remote_id || rs.id === `SH-${localOpen.branch_id || 'BR-MAIN'}-${terminalId}-${localOpen.id}`) &&
                 ((rs.status || '').toLowerCase() === 'closed' || Boolean(rs.closed_at))
               );

@@ -583,6 +583,25 @@ export async function pushUnsyncedData(db: Database.Database) {
         inv.parent_invoice_id ? String(inv.parent_invoice_id) : null
       ]);
 
+      if (inv.session_id) {
+        try {
+          const invBranch = inv.branch_id || branchId;
+          const invTerm = inv.terminal_id || terminalId;
+          const stubShiftId = `SH-${invBranch}-${invTerm}-${inv.session_id}`;
+          await pool.query(`
+            INSERT IGNORE INTO novafreshmart_terminal_shifts (
+              id, branch_id, terminal_id, username, opened_at, status
+            ) VALUES (?, ?, ?, ?, ?, 'open')
+          `, [
+            stubShiftId,
+            invBranch,
+            invTerm,
+            inv.cashier || 'Cashier',
+            inv.created_at || getSriLankaNowString()
+          ]);
+        } catch (_) {}
+      }
+
       // Insert sale items into remote
       for (const item of cartItems) {
         await pool.query(`
@@ -3813,6 +3832,149 @@ export async function logTerminalActivity(db: Database.Database, data: { action_
   }
 }
 
+// Recover recent terminal shifts from novafreshmart_sales when a POS has synced invoices (with shift_id)
+// before pushing novafreshmart_terminal_shifts, so Backoffice always shows real open/past shifts.
+export async function recoverMissingShiftsFromSales(
+  pool: any,
+  existingShifts: any[],
+  opts?: { terminalId?: string; startDate?: string; endDate?: string }
+): Promise<any[]> {
+  try {
+    let sql = `
+      SELECT
+        s.branch_id,
+        s.terminal_id,
+        s.shift_id,
+        b.name as branch_name,
+        t.name as terminal_name,
+        SUBSTRING_INDEX(MAX(CONCAT(s.created_at, '|||', COALESCE(NULLIF(s.cashier, ''), 'Cashier'))), '|||', -1) as latest_cashier,
+        COUNT(*) as bill_count,
+        MIN(s.created_at) as min_created,
+        MAX(s.created_at) as max_created,
+        COALESCE(SUM(s.total), 0) as total_sales,
+        COALESCE(SUM(CASE
+          WHEN UPPER(s.payment_method) = 'CASH' AND COALESCE(s.card_paid, 0) = 0 AND COALESCE(s.other_paid, 0) = 0 THEN s.total
+          WHEN s.cash_paid != 0 THEN CASE WHEN (COALESCE(s.cash_paid, 0) + COALESCE(s.card_paid, 0) + COALESCE(s.other_paid, 0)) > (s.total + 0.01) THEN (s.cash_paid - COALESCE(s.change_returned, 0)) ELSE s.cash_paid END
+          ELSE 0
+        END), 0) as cash_sales,
+        COALESCE(SUM(CASE
+          WHEN UPPER(s.payment_method) = 'CARD' AND COALESCE(s.cash_paid, 0) = 0 AND COALESCE(s.other_paid, 0) = 0 THEN s.total
+          ELSE COALESCE(s.card_paid, 0)
+        END), 0) as card_sales,
+        COALESCE(SUM(CASE
+          WHEN UPPER(s.payment_method) NOT IN ('CASH', 'CARD') AND UPPER(s.payment_method) NOT LIKE 'SPLIT%' AND COALESCE(s.cash_paid, 0) = 0 AND COALESCE(s.card_paid, 0) = 0 THEN s.total
+          ELSE COALESCE(s.other_paid, 0)
+        END), 0) as other_sales
+      FROM novafreshmart_sales s
+      LEFT JOIN novafreshmart_branches b ON s.branch_id = b.id
+      LEFT JOIN novafreshmart_terminals t ON s.terminal_id = t.id
+      WHERE s.shift_id IS NOT NULL AND TRIM(s.shift_id) != ''
+        AND s.created_at >= DATE_SUB(NOW(), INTERVAL 14 DAY)
+    `;
+    const params: any[] = [];
+    if (opts?.terminalId && opts.terminalId !== 'ALL') {
+      sql += ' AND (s.terminal_id = ? OR s.terminal_id LIKE ?)';
+      params.push(opts.terminalId, `%${opts.terminalId}%`);
+    }
+    if (opts?.startDate) {
+      sql += ' AND s.created_at >= ?';
+      params.push(opts.startDate + ' 00:00:00');
+    }
+    if (opts?.endDate) {
+      sql += ' AND s.created_at <= ?';
+      params.push(opts.endDate + ' 23:59:59');
+    }
+    sql += ' GROUP BY s.branch_id, s.terminal_id, s.shift_id, b.name, t.name ORDER BY min_created DESC';
+
+    const [rows]: any = await pool.query(sql, params);
+    if (!Array.isArray(rows) || rows.length === 0) return [];
+
+    let fullRealShifts: any[] = [];
+    try {
+      const [allReal]: any = await pool.query(
+        'SELECT id, terminal_id, opened_at FROM novafreshmart_terminal_shifts WHERE opened_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)'
+      );
+      if (Array.isArray(allReal)) fullRealShifts = allReal;
+    } catch (_) {}
+    const existingList = [
+      ...(Array.isArray(existingShifts) ? existingShifts : []),
+      ...fullRealShifts
+    ];
+    const todaySL = getSriLankaNowString().slice(0, 10);
+    const recovered: any[] = [];
+
+    for (const g of rows) {
+      const gTerm = String(g.terminal_id || 'TERM-01').trim();
+      const gBr = String(g.branch_id || 'BR-MAIN').trim();
+      const gShift = String(g.shift_id || '').trim();
+      if (!gShift) continue;
+
+      const synthId = gShift.startsWith('SH-') ? gShift : `SH-${gBr}-${gTerm}-${gShift}`;
+      const gShiftSuffix = gShift.split('-').pop() || gShift;
+
+      const alreadyExists = existingList.some((es: any) => {
+        if (String(es.terminal_id || '').trim().toLowerCase() !== gTerm.toLowerCase()) return false;
+        const esId = String(es.id || '').trim();
+        const esSuffix = esId.split('-').pop() || esId;
+        return esId === gShift || esId === synthId || esSuffix === gShiftSuffix;
+      });
+      if (alreadyExists) continue;
+
+      const gNum = Number(gShiftSuffix);
+      const hasNewerReal = existingList.some((es: any) => {
+        if (String(es.terminal_id || '').trim().toLowerCase() !== gTerm.toLowerCase()) return false;
+        const esOpened = String(es.opened_at || '');
+        const esNum = Number(String(es.id || '').split('-').pop());
+        return (esOpened && esOpened > String(g.min_created || '')) || (Number.isFinite(gNum) && Number.isFinite(esNum) && esNum > gNum);
+      });
+      const hasNewerGroup = rows.some((og: any) => {
+        if (String(og.terminal_id || '').trim().toLowerCase() !== gTerm.toLowerCase()) return false;
+        const ogShift = String(og.shift_id || '').trim();
+        if (ogShift === gShift) return false;
+        const ogNum = Number(ogShift.split('-').pop());
+        return (String(og.min_created || '') > String(g.min_created || '')) || (Number.isFinite(gNum) && Number.isFinite(ogNum) && ogNum > gNum);
+      });
+      const isFromEarlierDay = String(g.max_created || '').slice(0, 10) < todaySL;
+      const isClosed = hasNewerReal || hasNewerGroup || isFromEarlierDay;
+
+      recovered.push({
+        id: synthId,
+        branch_id: gBr,
+        terminal_id: gTerm,
+        branch_name: g.branch_name || null,
+        terminal_name: g.terminal_name || null,
+        username: g.latest_cashier || 'Cashier',
+        opened_at: g.min_created,
+        closed_at: isClosed ? g.max_created : null,
+        opening_cash: 0,
+        expected_cash: Number(g.cash_sales || 0),
+        closing_cash: null,
+        actual_cash: null,
+        cash_sales: Number(g.cash_sales || 0),
+        card_sales: Number(g.card_sales || 0),
+        other_sales: Number(g.other_sales || 0),
+        total_sales: Number(g.total_sales || 0),
+        total_refunds: 0,
+        cash_in: 0,
+        cash_out: 0,
+        discrepancy: 0,
+        notes: '',
+        status: isClosed ? 'closed' : 'open',
+        bill_count: Number(g.bill_count || 0),
+        live_sales: Number(g.total_sales || 0),
+        live_bills: Number(g.bill_count || 0),
+        live_cash: Number(g.cash_sales || 0),
+        is_uncounted: isClosed,
+        is_recovered_from_sales: true
+      });
+    }
+    return recovered;
+  } catch (e: any) {
+    console.warn('[Sync] recoverMissingShiftsFromSales error:', e?.message || e);
+    return [];
+  }
+}
+
 // Backoffice live monitoring data
 export async function getBackofficeOverview(db: Database.Database) {
   const isOnline = await checkRemoteConnection();
@@ -3837,13 +3999,19 @@ export async function getBackofficeOverview(db: Database.Database) {
       } catch (_) {}
 
       const terminals = Array.isArray(rawTerminals) ? rawTerminals.filter((t: any) => !deletedTermIds.has(String(t.id))) : [];
-      const [shifts]: any = await pool.query(`
+      const [rawShifts]: any = await pool.query(`
         SELECT s.*, b.name as branch_name, t.name as terminal_name
         FROM novafreshmart_terminal_shifts s
         LEFT JOIN novafreshmart_branches b ON s.branch_id = b.id
         LEFT JOIN novafreshmart_terminals t ON s.terminal_id = t.id
         ORDER BY s.opened_at DESC LIMIT 50
       `);
+      const shifts: any[] = Array.isArray(rawShifts) ? [...rawShifts] : [];
+      const recoveredShifts = await recoverMissingShiftsFromSales(pool, shifts);
+      if (recoveredShifts.length > 0) {
+        shifts.push(...recoveredShifts);
+        shifts.sort((a: any, b: any) => String(b.opened_at || '').localeCompare(String(a.opened_at || '')));
+      }
       const [todaySales]: any = await pool.query(`
         SELECT 
           branch_id,
