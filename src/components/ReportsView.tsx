@@ -3,7 +3,8 @@ import {
   FileText, Download, Calendar, Search, DollarSign, CreditCard, 
   Package, AlertTriangle, Printer, TrendingUp, RotateCcw, 
   Users, Truck, Tag, Barcode, Layers, ArrowUpRight, 
-  Building2, ChevronRight, CheckCircle, RefreshCw
+  Building2, ChevronRight, CheckCircle, RefreshCw,
+  Banknote, Landmark, Ticket
 } from 'lucide-react';
 import { formatSriLankaDateTime } from '../utils/dateUtils';
 import { isBranchAllowed, isProductBranchAllowed } from '../utils/branchAccess';
@@ -34,6 +35,7 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
   const [customStart, setCustomStart] = useState<string>('');
   const [customEnd, setCustomEnd] = useState<string>('');
   const [searchTerm, setSearchTerm] = useState<string>('');
+  const [paymentMethodFilter, setPaymentMethodFilter] = useState<string>('ALL');
   
   // Data stores
   const [invoices, setInvoices] = useState<any[]>(initialInvoices);
@@ -572,6 +574,11 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
         customer_name: inv.customer_name || 'Walk-in',
         sale_type: inv.sale_type || (inv.total < 0 ? 'REFUND' : 'SALE'),
         payment_method: inv.payment_method || 'Cash',
+        cash_paid: Number(inv.cash_paid || 0),
+        card_paid: Number(inv.card_paid || 0),
+        other_paid: Number(inv.other_paid || 0),
+        change_returned: Number(inv.change_returned || 0),
+        balance_due: Number(inv.balance_due || 0),
         items_count: items.reduce((c: number, it: any) => c + Math.abs(Number(it.quantity || 1)), 0),
         subtotal: Number(inv.total || 0) + Number(inv.discount || 0),
         discount: Number(inv.discount || 0),
@@ -579,6 +586,116 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
       };
     }).sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
   }, [periodInvoices]);
+
+  const invoicesRegistrySearched = useMemo(() => {
+    if (!searchTerm.trim()) return invoicesRegistryData;
+    const s = searchTerm.toLowerCase().trim();
+    return invoicesRegistryData.filter((item: any) =>
+      ['invoice_no', 'cashier', 'customer_name', 'terminal_id', 'payment_method'].some(f =>
+        String(item[f] || '').toLowerCase().includes(s)
+      )
+    );
+  }, [invoicesRegistryData, searchTerm]);
+
+  const invoicesRegistryPaymentStats = useMemo(() => {
+    const stats = {
+      totalBills: invoicesRegistrySearched.length,
+      grossTotal: 0,
+      totalDiscount: 0,
+      cash: { total: 0, count: 0 },
+      card: { total: 0, count: 0 },
+      bank: { total: 0, count: 0 },
+      credit: { total: 0, count: 0 },
+      voucher: { total: 0, count: 0 },
+      points: { total: 0, count: 0 },
+      split: { total: 0, count: 0 },
+      other: { total: 0, count: 0 }
+    };
+
+    invoicesRegistrySearched.forEach((inv: any) => {
+      const pmUpper = String(inv.payment_method || 'Cash').trim().toUpperCase();
+      const tot = Number(inv.total || 0);
+      const disc = Number(inv.discount || 0);
+      const cp = Number(inv.cash_paid || 0);
+      const cdp = Number(inv.card_paid || 0);
+      const op = Number(inv.other_paid || 0);
+      const chg = Number(inv.change_returned || 0);
+      const bal = Number(inv.balance_due || 0);
+
+      stats.grossTotal += tot;
+      stats.totalDiscount += disc;
+
+      const hasMultiTenders = [cp > 0, cdp > 0, op > 0].filter(Boolean).length > 1 || pmUpper.startsWith('SPLIT');
+      if (hasMultiTenders) {
+        stats.split.count += 1;
+        stats.split.total += tot;
+        const overpaid = (cp + cdp + op) > (tot + 0.01);
+        const netCash = cp !== 0 ? (overpaid ? (cp - chg) : cp) : 0;
+        if (netCash !== 0) {
+          stats.cash.total += netCash;
+          stats.cash.count += 1;
+        }
+        if (cdp !== 0) {
+          stats.card.total += cdp;
+          stats.card.count += 1;
+        }
+        if (op !== 0) {
+          if (pmUpper.includes('VOUCHER') && !pmUpper.includes('BANK')) {
+            stats.voucher.total += op;
+            stats.voucher.count += 1;
+          } else if (pmUpper.includes('CREDIT') && !pmUpper.includes('BANK')) {
+            stats.credit.total += op;
+            stats.credit.count += 1;
+          } else {
+            stats.bank.total += op;
+            stats.bank.count += 1;
+          }
+        }
+      } else if (pmUpper === 'CASH') {
+        stats.cash.total += tot;
+        stats.cash.count += 1;
+      } else if (pmUpper === 'CARD') {
+        stats.card.total += (cdp !== 0 ? cdp : tot);
+        stats.card.count += 1;
+      } else if (pmUpper.includes('BANK') || pmUpper.includes('TRANSFER') || pmUpper.includes('QR')) {
+        stats.bank.total += (op !== 0 ? op : tot);
+        stats.bank.count += 1;
+      } else if (pmUpper.includes('VOUCHER')) {
+        stats.voucher.total += (op !== 0 ? op : tot);
+        stats.voucher.count += 1;
+      } else if (pmUpper.includes('CREDIT')) {
+        stats.credit.total += (tot !== 0 ? tot : bal);
+        stats.credit.count += 1;
+      } else if (pmUpper.includes('POINT')) {
+        stats.points.total += tot;
+        stats.points.count += 1;
+      } else {
+        stats.other.total += tot;
+        stats.other.count += 1;
+      }
+    });
+
+    return stats;
+  }, [invoicesRegistrySearched]);
+
+  const invoicesRegistryFiltered = useMemo(() => {
+    if (paymentMethodFilter === 'ALL') return invoicesRegistrySearched;
+    return invoicesRegistrySearched.filter((inv: any) => {
+      const pmUpper = String(inv.payment_method || '').toUpperCase();
+      const cp = Number(inv.cash_paid || 0);
+      const cdp = Number(inv.card_paid || 0);
+      const op = Number(inv.other_paid || 0);
+      const isMulti = [cp > 0, cdp > 0, op > 0].filter(Boolean).length > 1 || pmUpper.startsWith('SPLIT');
+      if (paymentMethodFilter === 'SPLIT') return isMulti;
+      if (paymentMethodFilter === 'CASH') return pmUpper === 'CASH' || (isMulti && cp > 0);
+      if (paymentMethodFilter === 'CARD') return pmUpper === 'CARD' || (isMulti && cdp > 0);
+      if (paymentMethodFilter === 'BANK') return pmUpper.includes('BANK') || pmUpper.includes('TRANSFER') || pmUpper.includes('QR') || (isMulti && op > 0 && !pmUpper.includes('VOUCHER') && !pmUpper.includes('CREDIT'));
+      if (paymentMethodFilter === 'CREDIT') return pmUpper.includes('CREDIT');
+      if (paymentMethodFilter === 'VOUCHER') return pmUpper.includes('VOUCHER');
+      if (paymentMethodFilter === 'POINTS') return pmUpper.includes('POINT');
+      return true;
+    });
+  }, [invoicesRegistrySearched, paymentMethodFilter]);
 
   // 11. Refund & Exchange Audit Report
   const refundExchangeData = useMemo(() => {
@@ -1012,13 +1129,19 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
       `;
     } else if (activeReport === 'invoices_registry') {
       reportTitle = 'SALES INVOICES & TRANSACTION REGISTRY';
-      const totalRev = invoicesRegistryData.reduce((s, i) => s + i.total, 0);
-      const totalDisc = invoicesRegistryData.reduce((s, i) => s + i.discount, 0);
+      const totalRev = invoicesRegistryPaymentStats.grossTotal;
+      const totalDisc = invoicesRegistryPaymentStats.totalDiscount;
       summaryHtml = `
         <div class="kpi-grid">
-          <div class="kpi-card"><div class="kpi-label">Total Invoices</div><div class="kpi-val">${invoicesRegistryData.length}</div></div>
+          <div class="kpi-card"><div class="kpi-label">Total Invoices</div><div class="kpi-val">${invoicesRegistryPaymentStats.totalBills}</div></div>
           <div class="kpi-card"><div class="kpi-label">Gross Net Revenue</div><div class="kpi-val">${formatCurrency(totalRev)}</div></div>
           <div class="kpi-card"><div class="kpi-label">Discounts Granted</div><div class="kpi-val">${formatCurrency(totalDisc)}</div></div>
+          <div class="kpi-card"><div class="kpi-label">Cash (${invoicesRegistryPaymentStats.cash.count} bills)</div><div class="kpi-val">${formatCurrency(invoicesRegistryPaymentStats.cash.total)}</div></div>
+          <div class="kpi-card"><div class="kpi-label">Card (${invoicesRegistryPaymentStats.card.count} bills)</div><div class="kpi-val">${formatCurrency(invoicesRegistryPaymentStats.card.total)}</div></div>
+          <div class="kpi-card"><div class="kpi-label">Bank / Transfer (${invoicesRegistryPaymentStats.bank.count} bills)</div><div class="kpi-val">${formatCurrency(invoicesRegistryPaymentStats.bank.total)}</div></div>
+          ${invoicesRegistryPaymentStats.credit.count > 0 || invoicesRegistryPaymentStats.credit.total !== 0 ? `<div class="kpi-card"><div class="kpi-label">Credit (${invoicesRegistryPaymentStats.credit.count} bills)</div><div class="kpi-val">${formatCurrency(invoicesRegistryPaymentStats.credit.total)}</div></div>` : ''}
+          ${invoicesRegistryPaymentStats.voucher.count > 0 || invoicesRegistryPaymentStats.points.count > 0 ? `<div class="kpi-card"><div class="kpi-label">Voucher / Points (${invoicesRegistryPaymentStats.voucher.count + invoicesRegistryPaymentStats.points.count})</div><div class="kpi-val">${formatCurrency(invoicesRegistryPaymentStats.voucher.total + invoicesRegistryPaymentStats.points.total)}</div></div>` : ''}
+          ${invoicesRegistryPaymentStats.split.count > 0 ? `<div class="kpi-card"><div class="kpi-label">Split Bills (${invoicesRegistryPaymentStats.split.count})</div><div class="kpi-val">${formatCurrency(invoicesRegistryPaymentStats.split.total)}</div></div>` : ''}
         </div>
       `;
       tableHtml = `
@@ -1038,7 +1161,7 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
             </tr>
           </thead>
           <tbody>
-            ${invoicesRegistryData.map(item => `
+            ${invoicesRegistryFiltered.map(item => `
               <tr>
                 <td><strong>${item.invoice_no}</strong></td>
                 <td>${formatSriLankaDateTime(item.created_at)}</td>
@@ -1954,17 +2077,143 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="p-3 bg-emerald-50 rounded-xl border border-emerald-200">
                   <span className="text-[10px] font-bold uppercase text-emerald-800">Total Period Invoices</span>
-                  <div className="text-xl font-black text-emerald-950 mt-1">{invoicesRegistryData.length} bills</div>
+                  <div className="text-xl font-black text-emerald-950 mt-1">{invoicesRegistryPaymentStats.totalBills} bills</div>
                 </div>
                 <div className="p-3 bg-emerald-50 rounded-xl border border-emerald-200">
                   <span className="text-[10px] font-bold uppercase text-emerald-800">Gross Sales Value</span>
-                  <div className="text-xl font-black text-emerald-950 mt-1">Rs. {invoicesRegistryData.reduce((s, i) => s + i.total, 0).toLocaleString()}</div>
+                  <div className="text-xl font-black text-emerald-950 mt-1">Rs. {invoicesRegistryPaymentStats.grossTotal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
                 </div>
                 <div className="p-3 bg-emerald-50 rounded-xl border border-emerald-200">
                   <span className="text-[10px] font-bold uppercase text-emerald-800">Total Discounts</span>
-                  <div className="text-xl font-black text-emerald-950 mt-1">Rs. {invoicesRegistryData.reduce((s, i) => s + i.discount, 0).toLocaleString()}</div>
+                  <div className="text-xl font-black text-emerald-950 mt-1">Rs. {invoicesRegistryPaymentStats.totalDiscount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
                 </div>
               </div>
+
+              {/* Payment Method Analytic Cards */}
+              {(() => {
+                const gross = invoicesRegistryPaymentStats.grossTotal;
+                const pct = (val: number) => gross > 0 ? `${Math.round((val / gross) * 100)}%` : '0%';
+                const voucherPointsTotal = invoicesRegistryPaymentStats.voucher.total + invoicesRegistryPaymentStats.points.total;
+                const voucherPointsCount = invoicesRegistryPaymentStats.voucher.count + invoicesRegistryPaymentStats.points.count;
+                const cards = [
+                  {
+                    key: 'CASH',
+                    label: 'Cash',
+                    amount: invoicesRegistryPaymentStats.cash.total,
+                    count: invoicesRegistryPaymentStats.cash.count,
+                    icon: Banknote,
+                    bg: 'bg-emerald-50/70 border-emerald-200 hover:border-emerald-400',
+                    activeRing: 'ring-2 ring-emerald-500 border-emerald-500',
+                    labelCls: 'text-emerald-800',
+                    valCls: 'text-emerald-950',
+                    iconCls: 'text-emerald-600'
+                  },
+                  {
+                    key: 'CARD',
+                    label: 'Card',
+                    amount: invoicesRegistryPaymentStats.card.total,
+                    count: invoicesRegistryPaymentStats.card.count,
+                    icon: CreditCard,
+                    bg: 'bg-blue-50/70 border-blue-200 hover:border-blue-400',
+                    activeRing: 'ring-2 ring-blue-500 border-blue-500',
+                    labelCls: 'text-blue-800',
+                    valCls: 'text-blue-950',
+                    iconCls: 'text-blue-600'
+                  },
+                  {
+                    key: 'BANK',
+                    label: 'Bank / Transfer',
+                    amount: invoicesRegistryPaymentStats.bank.total,
+                    count: invoicesRegistryPaymentStats.bank.count,
+                    icon: Landmark,
+                    bg: 'bg-purple-50/70 border-purple-200 hover:border-purple-400',
+                    activeRing: 'ring-2 ring-purple-500 border-purple-500',
+                    labelCls: 'text-purple-800',
+                    valCls: 'text-purple-950',
+                    iconCls: 'text-purple-600'
+                  },
+                  {
+                    key: 'CREDIT',
+                    label: 'Credit',
+                    amount: invoicesRegistryPaymentStats.credit.total,
+                    count: invoicesRegistryPaymentStats.credit.count,
+                    icon: DollarSign,
+                    bg: 'bg-amber-50/70 border-amber-200 hover:border-amber-400',
+                    activeRing: 'ring-2 ring-amber-500 border-amber-500',
+                    labelCls: 'text-amber-800',
+                    valCls: 'text-amber-950',
+                    iconCls: 'text-amber-600'
+                  },
+                  {
+                    key: 'VOUCHER',
+                    label: 'Voucher / Points',
+                    amount: voucherPointsTotal,
+                    count: voucherPointsCount,
+                    icon: Ticket,
+                    bg: 'bg-teal-50/70 border-teal-200 hover:border-teal-400',
+                    activeRing: 'ring-2 ring-teal-500 border-teal-500',
+                    labelCls: 'text-teal-800',
+                    valCls: 'text-teal-950',
+                    iconCls: 'text-teal-600'
+                  },
+                  {
+                    key: 'SPLIT',
+                    label: 'Split Bills',
+                    amount: invoicesRegistryPaymentStats.split.total,
+                    count: invoicesRegistryPaymentStats.split.count,
+                    icon: Layers,
+                    bg: 'bg-indigo-50/70 border-indigo-200 hover:border-indigo-400',
+                    activeRing: 'ring-2 ring-indigo-500 border-indigo-500',
+                    labelCls: 'text-indigo-800',
+                    valCls: 'text-indigo-950',
+                    iconCls: 'text-indigo-600'
+                  }
+                ];
+                return (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                        Payment Method Analytics ({dateLabel})
+                      </span>
+                      {paymentMethodFilter !== 'ALL' && (
+                        <button
+                          onClick={() => setPaymentMethodFilter('ALL')}
+                          className="text-[10px] font-bold text-emerald-700 hover:text-emerald-900 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-lg cursor-pointer"
+                        >
+                          Filtered: {paymentMethodFilter} &bull; Clear Filter
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+                      {cards.map(c => {
+                        const Icon = c.icon;
+                        const active = paymentMethodFilter === c.key;
+                        return (
+                          <button
+                            key={c.key}
+                            type="button"
+                            onClick={() => setPaymentMethodFilter(active ? 'ALL' : c.key)}
+                            className={`text-left p-3 rounded-xl border transition-all cursor-pointer ${c.bg} ${active ? c.activeRing : ''}`}
+                            title={`Click to filter invoices by ${c.label}`}
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className={`text-[10px] font-bold uppercase ${c.labelCls}`}>{c.label}</span>
+                              <Icon size={13} className={c.iconCls} />
+                            </div>
+                            <div className={`text-base font-black mt-1 font-mono ${c.valCls}`}>
+                              Rs. {c.amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            </div>
+                            <div className="flex items-center justify-between text-[10px] font-semibold text-slate-500 mt-1">
+                              <span>{c.count} {c.count === 1 ? 'bill' : 'bills'}</span>
+                              <span>{pct(c.amount)}</span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
 
               <table className="w-full text-left text-xs border-collapse">
                 <thead>
@@ -1982,24 +2231,36 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {applySearch(invoicesRegistryData, ['invoice_no', 'cashier', 'customer_name', 'terminal_id']).map(row => (
-                    <tr key={row.id} className="hover:bg-slate-50">
-                      <td className="py-2.5 px-3 font-mono font-bold text-emerald-800">{row.invoice_no}</td>
-                      <td className="py-2.5 px-3 text-slate-500">{formatSriLankaDateTime(row.created_at)}</td>
-                      <td className="py-2.5 px-3 font-mono text-[11px] text-slate-600">{row.terminal_id}</td>
-                      <td className="py-2.5 px-3 font-semibold text-slate-800">{row.cashier}</td>
-                      <td className="py-2.5 px-3 text-slate-600">{row.customer_name}</td>
-                      <td className="py-2.5 px-3">
-                        <span className={`px-2 py-0.5 rounded text-[10px] font-black ${row.sale_type === 'REFUND' ? 'bg-red-100 text-red-800' : row.sale_type === 'EXCHANGE' ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800'}`}>
-                          {row.sale_type}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-3 text-slate-600">{row.payment_method}</td>
-                      <td className="py-2.5 px-3 text-right font-mono">Rs. {row.subtotal.toFixed(2)}</td>
-                      <td className="py-2.5 px-3 text-right font-mono text-rose-600">Rs. {row.discount.toFixed(2)}</td>
-                      <td className="py-2.5 px-3 text-right font-mono font-black text-slate-900">Rs. {row.total.toFixed(2)}</td>
-                    </tr>
-                  ))}
+                  {invoicesRegistryFiltered.map(row => {
+                    const isSplitRow = [row.cash_paid > 0, row.card_paid > 0, row.other_paid > 0].filter(Boolean).length > 1 || String(row.payment_method || '').toUpperCase().startsWith('SPLIT');
+                    return (
+                      <tr key={row.id} className="hover:bg-slate-50">
+                        <td className="py-2.5 px-3 font-mono font-bold text-emerald-800">{row.invoice_no}</td>
+                        <td className="py-2.5 px-3 text-slate-500">{formatSriLankaDateTime(row.created_at)}</td>
+                        <td className="py-2.5 px-3 font-mono text-[11px] text-slate-600">{row.terminal_id}</td>
+                        <td className="py-2.5 px-3 font-semibold text-slate-800">{row.cashier}</td>
+                        <td className="py-2.5 px-3 text-slate-600">{row.customer_name}</td>
+                        <td className="py-2.5 px-3">
+                          <span className={`px-2 py-0.5 rounded text-[10px] font-black ${row.sale_type === 'REFUND' ? 'bg-red-100 text-red-800' : row.sale_type === 'EXCHANGE' ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800'}`}>
+                            {row.sale_type}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-600">
+                          <div>{row.payment_method}</div>
+                          {isSplitRow && (
+                            <div className="flex flex-wrap gap-1 mt-0.5 text-[9px] font-bold">
+                              {row.cash_paid > 0 && <span className="bg-emerald-50 text-emerald-700 px-1 rounded">Cash {row.cash_paid.toFixed(0)}</span>}
+                              {row.card_paid > 0 && <span className="bg-blue-50 text-blue-700 px-1 rounded">Card {row.card_paid.toFixed(0)}</span>}
+                              {row.other_paid > 0 && <span className="bg-purple-50 text-purple-700 px-1 rounded">Other {row.other_paid.toFixed(0)}</span>}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono">Rs. {row.subtotal.toFixed(2)}</td>
+                        <td className="py-2.5 px-3 text-right font-mono text-rose-600">Rs. {row.discount.toFixed(2)}</td>
+                        <td className="py-2.5 px-3 text-right font-mono font-black text-slate-900">Rs. {row.total.toFixed(2)}</td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
