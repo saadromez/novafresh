@@ -88,7 +88,12 @@ export default function BranchTerminalBackoffice({ currentUser }: any) {
     setPastShiftDetailsData({ transactions: [], invoices: [], loading: true });
     try {
       // @ts-ignore
-      const res = await window.db.invoke('get-session-details', sess.id);
+      const res = await window.db.invoke('get-session-details', {
+        id: sess.id,
+        remote_id: sess.remote_id || (String(sess.id || '').startsWith('SH-') ? sess.id : null),
+        terminal_id: sess.terminal_id,
+        branch_id: sess.branch_id
+      });
       if (res) {
         setPastShiftDetailsData({
           transactions: res.transactions || [],
@@ -99,7 +104,10 @@ export default function BranchTerminalBackoffice({ currentUser }: any) {
           setSelectedPastShiftForModal((prev: any) => ({
             ...prev,
             ...res.session,
-            actual_cash: res.session.actual_cash != null ? Number(res.session.actual_cash) : (res.session.closing_cash != null ? Number(res.session.closing_cash) : prev?.actual_cash)
+            terminal_name: res.session.terminal_name || prev?.terminal_name,
+            branch_name: res.session.branch_name || prev?.branch_name,
+            actual_cash: res.session.actual_cash != null ? Number(res.session.actual_cash) : (res.session.closing_cash != null ? Number(res.session.closing_cash) : prev?.actual_cash),
+            closing_cash: res.session.closing_cash != null ? Number(res.session.closing_cash) : (res.session.actual_cash != null ? Number(res.session.actual_cash) : prev?.closing_cash)
           }));
         }
       } else {
@@ -187,7 +195,20 @@ export default function BranchTerminalBackoffice({ currentUser }: any) {
     setLoadingShiftDetails(true);
     try {
       // @ts-ignore
-      const details = await window.db.invoke('get-session-details', s.id);
+      const details = await window.db.invoke('get-session-details', {
+        id: s.id,
+        remote_id: s.remote_id || (String(s.id || '').startsWith('SH-') ? s.id : null),
+        terminal_id: s.terminal_id,
+        branch_id: s.branch_id
+      });
+      if (details?.session) {
+        setSelectedShiftForDetails((prev: any) => ({
+          ...prev,
+          ...details.session,
+          terminal_name: details.session.terminal_name || prev?.terminal_name,
+          branch_name: details.session.branch_name || prev?.branch_name
+        }));
+      }
       setShiftDetailData(details || { session: s, transactions: [], invoices: [] });
     } catch (e) {
       console.error('Failed to get shift details:', e);

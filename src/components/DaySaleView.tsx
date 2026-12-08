@@ -667,7 +667,12 @@ export default function DaySaleView({ session, invoices = [], loadSession, loadI
     setActiveModalTab('summary');
     try {
       // @ts-ignore
-      const details = await window.db.invoke('get-session-details', s.id);
+      const details = await window.db.invoke('get-session-details', {
+        id: s.id,
+        remote_id: s.remote_id || (String(s.id || '').startsWith('SH-') ? s.id : null),
+        terminal_id: s.terminal_id,
+        branch_id: s.branch_id
+      });
       setSessionDetailData(details || { session: s, transactions: [], invoices: [] });
     } catch (e) {
       console.error('Failed to load session details:', e);
@@ -681,7 +686,12 @@ export default function DaySaleView({ session, invoices = [], loadSession, loadI
     setReprintingId(s.id);
     try {
       // @ts-ignore
-      const details = await window.db.invoke('get-session-details', s.id);
+      const details = await window.db.invoke('get-session-details', {
+        id: s.id,
+        remote_id: s.remote_id || (String(s.id || '').startsWith('SH-') ? s.id : null),
+        terminal_id: s.terminal_id,
+        branch_id: s.branch_id
+      });
       const invList = details?.invoices || [];
       const txList = details?.transactions || [];
       const sess = details?.session ? { ...s, ...details.session } : s;

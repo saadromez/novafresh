@@ -3249,37 +3249,80 @@ ipcMain.handle('get-session-details', async (_, sessionIdArg) => {
   const argTerminalId = isObj && sessionIdArg.terminal_id ? String(sessionIdArg.terminal_id) : null;
 
   const rawId = String(sessionId || '').trim();
-  const numericMatch = rawId.match(/(\d+)$/);
-  const numericId = (argLocalId && Number.isFinite(argLocalId))
-    ? argLocalId
-    : (numericMatch ? Number(numericMatch[1]) : (isNaN(Number(rawId)) ? null : Number(rawId)));
   const lookupKey = argRemoteId || rawId;
+  const isCloudShiftId = /^SH-/i.test(lookupKey) || /^SH-/i.test(rawId);
+  const numericMatch = rawId.match(/(\d+)$/);
+  const numericId = (argLocalId != null && Number.isFinite(argLocalId))
+    ? argLocalId
+    : (numericMatch ? Number(numericMatch[1]) : (!isNaN(Number(rawId)) && rawId !== '' ? Number(rawId) : null));
 
-  let session: any = db.prepare(`
-    SELECT * FROM sessions 
-    WHERE (id = ? OR remote_id = ? OR (? IS NOT NULL AND id = ? AND (? IS NULL OR terminal_id = ?)))
-    ORDER BY id DESC LIMIT 1
-  `).get(rawId, lookupKey, numericId, numericId, argTerminalId, argTerminalId);
-  if (!session && numericId) {
-    session = db.prepare('SELECT * FROM sessions WHERE id = ? OR remote_id = ? LIMIT 1').get(numericId, lookupKey);
+  let session: any = null;
+  let fromCloudShift = false;
+
+  if (isCloudShiftId) {
+    // Cloud shift ID (e.g. SH-BR-MAIN-TERM-01-54): match strictly by exact remote_id locally,
+    // NEVER by bare auto-increment local sessions.id across terminals.
+    session = db.prepare('SELECT * FROM sessions WHERE remote_id = ? ORDER BY id DESC LIMIT 1').get(lookupKey);
+  } else {
+    session = db.prepare(`
+      SELECT * FROM sessions 
+      WHERE (id = ? OR remote_id = ?) AND (? IS NULL OR terminal_id = ?)
+      ORDER BY id DESC LIMIT 1
+    `).get(numericId ?? rawId, lookupKey, argTerminalId, argTerminalId);
+    if (!session && numericId != null && !argTerminalId) {
+      session = db.prepare('SELECT * FROM sessions WHERE id = ? OR remote_id = ? ORDER BY id DESC LIMIT 1').get(numericId, lookupKey);
+    }
+  }
+
+  // Always check live MariaDB first for cloud shift IDs (or when missing locally) so Backoffice shows the authoritative count/audit/cashier
+  try {
+    const isOnline = await checkRemoteConnection(1500);
+    if (isOnline && (isCloudShiftId || !session)) {
+      const pool = getRemotePool();
+      const [remoteShifts]: any = isCloudShiftId
+        ? await pool.query('SELECT * FROM novafreshmart_terminal_shifts WHERE id = ? LIMIT 1', [lookupKey])
+        : await pool.query(
+            'SELECT * FROM novafreshmart_terminal_shifts WHERE id = ? OR (id LIKE ? AND (? IS NULL OR terminal_id = ?)) LIMIT 1',
+            [lookupKey, `%-${rawId}`, argTerminalId, argTerminalId]
+          );
+
+      if (Array.isArray(remoteShifts) && remoteShifts.length > 0) {
+        const rs = remoteShifts[0];
+        if (!session || session.synced !== 0) {
+          session = rs;
+          fromCloudShift = true;
+        }
+      } else if (!session) {
+        const recoveredList = await recoverMissingShiftsFromSales(pool, [], { terminalId: argTerminalId || undefined });
+        const matchedRec = recoveredList.find((r: any) => {
+          const rSuffix = String(r.id || '').split('-').pop();
+          return r.id === lookupKey || r.id === rawId || (numericId != null && Number(rSuffix) === Number(numericId) && (!argTerminalId || r.terminal_id === argTerminalId));
+        });
+        if (matchedRec) {
+          session = matchedRec;
+          fromCloudShift = true;
+        }
+      }
+    }
+  } catch (e: any) {
+    console.warn('[get-session-details] pre-fetch cloud shift error:', e?.message || e);
   }
 
   let transactions: any[] = [];
   let invoices: any[] = [];
 
-  if (session) {
+  if (session && !fromCloudShift) {
     const shiftId = session.remote_id || session.id;
     transactions = db.prepare(`
       SELECT * FROM session_transactions 
       WHERE session_id = ? OR shift_id = ? OR (shift_id IS NOT NULL AND session_id = ?)
-         OR session_id = ?
          OR (terminal_id = ? AND created_at >= ? AND (created_at <= ? OR ? IS NULL))
       ORDER BY created_at ASC, id ASC
-    `).all(session.id, shiftId, lookupKey, numericId, session.terminal_id, session.opened_at, session.closed_at, session.closed_at);
-    invoices = db.prepare('SELECT * FROM invoices WHERE session_id = ? OR session_id = ? ORDER BY id ASC').all(session.id, numericId || session.id);
+    `).all(session.id, shiftId, lookupKey, session.terminal_id, session.opened_at, session.closed_at, session.closed_at);
+    invoices = db.prepare('SELECT * FROM invoices WHERE session_id = ? ORDER BY id ASC').all(session.id);
 
     // If no direct session_id match (e.g. from cloud pull or legacy records), look up by shift time window & terminal
-    if (invoices.length === 0 && session.opened_at) {
+    if (invoices.length === 0 && session.opened_at && typeof session.id === 'number') {
       try {
         invoices = db.prepare(`
           SELECT * FROM invoices 
@@ -3301,43 +3344,19 @@ ipcMain.handle('get-session-details', async (_, sessionIdArg) => {
     }
   }
 
-  // If session, invoices, or transactions not found locally, query remote MariaDB
-  if (!session || invoices.length === 0 || transactions.length === 0) {
+  // If invoices or transactions not found locally (or shift came directly from cloud), query remote MariaDB
+  if (session && (invoices.length === 0 || transactions.length === 0)) {
     try {
       const isOnline = await checkRemoteConnection(1500);
       if (isOnline) {
         const pool = getRemotePool();
-        if (!session) {
-          const [remoteShifts]: any = await pool.query(
-            "SELECT * FROM novafreshmart_terminal_shifts WHERE id = ? OR id LIKE ? OR id = ? LIMIT 1",
-            [lookupKey, `%-${rawId}`, `SH-%-${numericId}`]
-          );
-          if (Array.isArray(remoteShifts) && remoteShifts.length > 0) {
-            session = remoteShifts[0];
-          } else {
-            const recoveredList = await recoverMissingShiftsFromSales(pool, [], { terminalId: argTerminalId || undefined });
-            const matchedRec = recoveredList.find((r: any) => {
-              const rSuffix = String(r.id || '').split('-').pop();
-              return r.id === lookupKey || r.id === rawId || (numericId != null && Number(rSuffix) === Number(numericId));
-            });
-            if (matchedRec) session = matchedRec;
-          }
-        }
 
-        if (session) {
-          session = {
-            ...session,
-            actual_cash: session.actual_cash != null ? Number(session.actual_cash) : (session.closing_cash != null ? Number(session.closing_cash) : 0),
-            closing_cash: session.closing_cash != null ? Number(session.closing_cash) : (session.actual_cash != null ? Number(session.actual_cash) : 0)
-          };
-        }
-
-        if (session && invoices.length === 0) {
+        if (invoices.length === 0) {
           const shiftId = session.remote_id || session.id;
-          const numIdStr = numericId ? String(numericId) : (String(shiftId).match(/(\d+)$/)?.[1] || String(shiftId));
+          const numIdStr = numericId != null ? String(numericId) : (String(shiftId).match(/(\d+)$/)?.[1] || String(shiftId));
           const [remoteSales]: any = await pool.query(
-            "SELECT * FROM novafreshmart_sales WHERE shift_id = ? OR shift_id = ? OR (terminal_id = ? AND created_at >= ? AND (created_at <= ? OR ? IS NULL)) ORDER BY created_at ASC",
-            [shiftId, numIdStr, session.terminal_id, session.opened_at, session.closed_at, session.closed_at]
+            "SELECT * FROM novafreshmart_sales WHERE terminal_id = ? AND (shift_id = ? OR shift_id = ? OR (created_at >= ? AND (created_at <= ? OR ? IS NULL))) ORDER BY created_at ASC",
+            [session.terminal_id, shiftId, numIdStr, session.opened_at, session.closed_at, session.closed_at]
           );
           if (Array.isArray(remoteSales) && remoteSales.length > 0) {
             invoices = remoteSales.map((s: any) => ({
@@ -3389,27 +3408,34 @@ ipcMain.handle('get-session-details', async (_, sessionIdArg) => {
   }
 
   if (!session) return null;
+  session = {
+    ...session,
+    actual_cash: session.actual_cash != null ? Number(session.actual_cash) : (session.closing_cash != null ? Number(session.closing_cash) : 0),
+    closing_cash: session.closing_cash != null ? Number(session.closing_cash) : (session.actual_cash != null ? Number(session.actual_cash) : 0)
+  };
   return { session, transactions, invoices };
 });
 
 ipcMain.handle('audit-shift-actual-cash', async (_, { sessionId, shiftId, actualCash, notes, auditedBy = 'Admin' }: any) => {
   const actual = Number(actualCash || 0);
-  const targetId = shiftId || sessionId;
+  const targetId = String(shiftId || sessionId || '').trim();
+  const isCloudShiftTarget = /^SH-/i.test(targetId) || /^SH-/i.test(String(sessionId || ''));
   console.log(`[audit-shift-actual-cash] Auditing shift ${targetId} with actual cash Rs. ${actual}`);
 
-  // 1. Fetch current session data from local SQLite
-  let sess: any = db.prepare('SELECT * FROM sessions WHERE id = ? OR remote_id = ?').get(sessionId, targetId);
+  // 1. Fetch current session data from local SQLite (strictly by remote_id for SH- cloud IDs)
+  let sess: any = isCloudShiftTarget
+    ? db.prepare('SELECT * FROM sessions WHERE remote_id = ? LIMIT 1').get(targetId)
+    : db.prepare('SELECT * FROM sessions WHERE id = ? OR remote_id = ? LIMIT 1').get(sessionId, targetId);
 
-  // If not in local SQLite, try to find in MariaDB
+  // If online, also fetch from MariaDB (authoritative for multi-terminal shifts)
   let remoteShift: any = null;
   try {
     const isOnline = await checkRemoteConnection(2000);
     if (isOnline) {
       const pool = getRemotePool();
-      const [rows]: any = await pool.query(
-        'SELECT * FROM novafreshmart_terminal_shifts WHERE id = ? OR id LIKE ? LIMIT 1',
-        [targetId, `%-${sessionId}`]
-      );
+      const [rows]: any = isCloudShiftTarget
+        ? await pool.query('SELECT * FROM novafreshmart_terminal_shifts WHERE id = ? LIMIT 1', [targetId])
+        : await pool.query('SELECT * FROM novafreshmart_terminal_shifts WHERE id = ? OR id LIKE ? LIMIT 1', [targetId, `%-${sessionId}`]);
       if (Array.isArray(rows) && rows.length > 0) {
         remoteShift = rows[0];
       }
@@ -3418,10 +3444,10 @@ ipcMain.handle('audit-shift-actual-cash', async (_, { sessionId, shiftId, actual
     console.warn('[audit-shift-actual-cash] Error querying remote shift:', err.message);
   }
 
-  const openingCash = Number(sess?.opening_cash || remoteShift?.opening_cash || 0);
-  const cashSales = Number(sess?.cash_sales || remoteShift?.cash_sales || 0);
-  const cashIn = Number(sess?.cash_in || remoteShift?.cash_in || 0);
-  const cashOut = Number(sess?.cash_out || remoteShift?.cash_out || 0);
+  const openingCash = Number(remoteShift?.opening_cash ?? sess?.opening_cash ?? 0);
+  const cashSales = Number(remoteShift?.cash_sales ?? sess?.cash_sales ?? 0);
+  const cashIn = Number(remoteShift?.cash_in ?? sess?.cash_in ?? 0);
+  const cashOut = Number(remoteShift?.cash_out ?? sess?.cash_out ?? 0);
 
   // Expected Cash = Opening Balance + Net Cash Sales + Cash In - Cash Out
   const expectedCash = openingCash + cashSales + cashIn - cashOut;
@@ -3447,15 +3473,27 @@ ipcMain.handle('audit-shift-actual-cash', async (_, { sessionId, shiftId, actual
     const isOnline = await checkRemoteConnection(2000);
     if (isOnline) {
       const pool = getRemotePool();
-      await pool.query(`
-        UPDATE novafreshmart_terminal_shifts SET
-          closing_cash = ?,
-          expected_cash = ?,
-          discrepancy = ?,
-          notes = CONCAT(COALESCE(notes, ''), ' | ', ?),
-          synced_at = CURRENT_TIMESTAMP
-        WHERE id = ? OR id LIKE ?
-      `, [actual, expectedCash, discrepancy, auditNote, targetId, `%-${sessionId}`]);
+      if (isCloudShiftTarget) {
+        await pool.query(`
+          UPDATE novafreshmart_terminal_shifts SET
+            closing_cash = ?,
+            expected_cash = ?,
+            discrepancy = ?,
+            notes = CONCAT(COALESCE(notes, ''), ' | ', ?),
+            synced_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `, [actual, expectedCash, discrepancy, auditNote, targetId]);
+      } else {
+        await pool.query(`
+          UPDATE novafreshmart_terminal_shifts SET
+            closing_cash = ?,
+            expected_cash = ?,
+            discrepancy = ?,
+            notes = CONCAT(COALESCE(notes, ''), ' | ', ?),
+            synced_at = CURRENT_TIMESTAMP
+          WHERE id = ? OR id LIKE ?
+        `, [actual, expectedCash, discrepancy, auditNote, targetId, `%-${sessionId}`]);
+      }
 
       // Also log audit activity
       const branchId = sess?.branch_id || remoteShift?.branch_id || 'BR-MAIN';
