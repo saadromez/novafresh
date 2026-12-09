@@ -515,9 +515,13 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
         setTerminalConfig(st.config);
         const tid = st.config.current_terminal_id;
         // @ts-ignore
-        const sess = await window.db.getActiveSession(tid).catch(() => null);
-        if (sess && (sess.status === 'OPEN' || sess.status === 'open')) {
-          setActiveSession(sess);
+        const sess = await window.db.getActiveSession(tid).catch(() => undefined);
+        if (sess !== undefined) {
+          if (sess && (sess.status === 'OPEN' || sess.status === 'open')) {
+            setActiveSession(sess);
+          } else {
+            setActiveSession(null);
+          }
         }
       }
 

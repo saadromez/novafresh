@@ -2769,6 +2769,29 @@ ipcMain.handle('get-active-session', async (_, customTerminalId) => {
         `).get(terminalId, r.id, typeof r.opened_at === 'string' ? r.opened_at.replace('T', ' ').slice(0, 19) : '') : null;
 
         if (!localClosedBlock) {
+          if (!isBackofficeServer) {
+            let localAdopted: any = db.prepare(
+              "SELECT * FROM sessions WHERE remote_id = ? AND terminal_id = ? ORDER BY id DESC LIMIT 1"
+            ).get(r.id, terminalId);
+            if (!localAdopted) {
+              const insRes = db.prepare(`
+                INSERT INTO sessions (opening_cash, branch_id, terminal_id, username, status, synced, remote_id, opened_at)
+                VALUES (?, ?, ?, ?, 'OPEN', 1, ?, ?)
+              `).run(
+                Number(r.opening_cash || 0),
+                r.branch_id || config.current_branch_id || 'BR-MAIN',
+                terminalId,
+                r.username || 'Cashier',
+                r.id,
+                r.opened_at || getSriLankaNowString()
+              );
+              localAdopted = db.prepare("SELECT * FROM sessions WHERE id = ?").get(insRes.lastInsertRowid);
+            } else if ((localAdopted.status || '').toUpperCase() !== 'OPEN') {
+              db.prepare("UPDATE sessions SET status = 'OPEN', closed_at = NULL, synced = 1 WHERE id = ?").run(localAdopted.id);
+              localAdopted = db.prepare("SELECT * FROM sessions WHERE id = ?").get(localAdopted.id);
+            }
+            return localAdopted;
+          }
           return {
             ...r,
             status: 'OPEN'
@@ -3195,11 +3218,12 @@ ipcMain.handle('close-session', async (_, { sessionId, actualCash, expectedCash,
 ipcMain.handle('force-reset-terminal-session', async (_, customTerminalId) => {
   const config = getTerminalConfig(db);
   const terminalId = customTerminalId || config.current_terminal_id || 'TERM-01';
+  const nowCloseStr = getSriLankaNowString();
   db.prepare(`
     UPDATE sessions 
-    SET status = 'CLOSED', closed_at = CURRENT_TIMESTAMP, synced = 0 
+    SET status = 'CLOSED', closed_at = ?, synced = 0 
     WHERE terminal_id = ? AND (status = 'OPEN' OR status = 'open')
-  `).run(terminalId);
+  `).run(nowCloseStr, terminalId);
 
   try {
     const isOnline = await checkRemoteConnection();
@@ -3207,9 +3231,9 @@ ipcMain.handle('force-reset-terminal-session', async (_, customTerminalId) => {
       const pool = getRemotePool();
       const [updReset]: any = await pool.query(`
         UPDATE novafreshmart_terminal_shifts 
-        SET status = 'closed', closed_at = CURRENT_TIMESTAMP 
+        SET status = 'closed', closed_at = ? 
         WHERE terminal_id = ? AND (status = 'open' OR status = 'OPEN')
-      `, [terminalId]);
+      `, [nowCloseStr, terminalId]);
 
       if (!updReset || Number(updReset.affectedRows || 0) === 0) {
         const [existingTermShifts]: any = await pool.query(
@@ -3218,7 +3242,6 @@ ipcMain.handle('force-reset-terminal-session', async (_, customTerminalId) => {
         );
         const recOpen = (await recoverMissingShiftsFromSales(pool, existingTermShifts || [], { terminalId }))
           .filter((r: any) => (r.status || '').toLowerCase() === 'open');
-        const nowCloseStr = getSriLankaNowString();
         for (const r of recOpen) {
           await pool.query(`
             INSERT INTO novafreshmart_terminal_shifts (
@@ -3234,6 +3257,18 @@ ipcMain.handle('force-reset-terminal-session', async (_, customTerminalId) => {
           ]);
         }
       }
+
+      try {
+        await pool.query(`
+          INSERT INTO novafreshmart_terminal_logs (branch_id, terminal_id, username, action_type, details)
+          VALUES (?, ?, ?, 'FORCE_RESET_SESSION', ?)
+        `, [
+          config.current_branch_id || 'BR-MAIN',
+          terminalId,
+          config.current_terminal_name || config.current_terminal_id || 'Admin',
+          `Force closed/reset open session on ${terminalId} from ${config.current_terminal_id || 'local'} at ${nowCloseStr}`
+        ]);
+      } catch (_) {}
     }
   } catch (_) {}
 
@@ -3571,7 +3606,7 @@ ipcMain.handle('checkout', async (_, {
   // STRICT SESSION ENFORCEMENT: Terminal must have an open cash register session
   let activeSession: any = null;
   if (sessionId) {
-    activeSession = db.prepare("SELECT * FROM sessions WHERE id = ? AND (status = 'OPEN' OR status = 'open') AND terminal_id = ?").get(sessionId, terminalId);
+    activeSession = db.prepare("SELECT * FROM sessions WHERE (id = ? OR remote_id = ?) AND (status = 'OPEN' OR status = 'open') AND terminal_id = ?").get(sessionId, String(sessionId), terminalId);
   }
   if (!activeSession) {
     activeSession = db.prepare("SELECT * FROM sessions WHERE terminal_id = ? AND (status = 'OPEN' OR status = 'open') ORDER BY id DESC LIMIT 1").get(terminalId);
