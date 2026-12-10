@@ -2101,8 +2101,13 @@ ipcMain.handle('get-categories', async () => {
     const newStock = (product.stock !== undefined && product.stock !== null && product.stock !== '') ? Number(product.stock) : oldStock;
     const stockDiff = newStock - oldStock;
 
+    const safePrice = Number(product.price || 0);
+    const safeWholesale = Number(product.wholesale_price || 0);
+    const safeCost = Number(product.cost_price || 0);
+    const safeBarcode = product.barcode ? String(product.barcode).trim() : null;
+
     const res = db.prepare('UPDATE products SET name = ?, price = ?, cost_price = ?, stock = ?, barcode = ?, item_code = ?, low_stock_alert = ?, category_id = ?, brand_id = ?, supplier_id = ?, has_variants = ?, requires_batch = ?, image_data = ?, size = ?, color = ?, expiry_date = ?, branch_id = ?, wholesale_price = ?, unit = ?, is_scale_item = ?, plu = ?, allow_price_override = ?, synced = 0 WHERE id = ?')
-      .run(product.name, product.price, product.cost_price, newStock, product.barcode || null, product.item_code || null, lowStockAlert, safeCategoryId, product.brand_id || null, product.supplier_id || null, product.has_variants ? 1 : 0, product.requires_batch ? 1 : 0, product.image_data || null, product.size || null, product.color || null, product.expiry_date || null, product.branch_id || 'ALL', product.wholesale_price || 0, safeUnit, product.is_scale_item ? 1 : 0, product.plu || null, allowOverride, product.id);
+      .run(product.name, safePrice, safeCost, newStock, safeBarcode, product.item_code || null, lowStockAlert, safeCategoryId, product.brand_id || null, product.supplier_id || null, product.has_variants ? 1 : 0, product.requires_batch ? 1 : 0, product.image_data || null, product.size || null, product.color || null, product.expiry_date || null, product.branch_id || 'ALL', safeWholesale, safeUnit, product.is_scale_item ? 1 : 0, product.plu || null, allowOverride, product.id);
 
     const updatedBatchIds: number[] = [];
     if (Math.abs(stockDiff) > 0.0001) {
@@ -2143,7 +2148,7 @@ ipcMain.handle('get-categories', async () => {
     }
 
     try {
-      const isOnline = await checkRemoteConnection(2000);
+      const isOnline = await checkRemoteConnection(5000);
       if (isOnline) {
         const pool = getRemotePool();
         await pool.query(`
@@ -2169,13 +2174,13 @@ ipcMain.handle('get-categories', async () => {
         `, [
           String(product.id),
           product.branch_id || 'ALL',
-          product.barcode || '',
+          safeBarcode || '',
           product.name,
           catName,
           String(safeCategoryId),
-          product.price,
-          product.wholesale_price || 0,
-          product.cost_price || 0,
+          safePrice,
+          safeWholesale,
+          safeCost,
           newStock,
           safeUnit,
           product.is_scale_item ? 1 : 0,
@@ -2183,6 +2188,30 @@ ipcMain.handle('get-categories', async () => {
           allowOverride,
           product.expiry_date || null
         ]);
+
+        if (safeBarcode) {
+          await pool.query(`
+            UPDATE novafreshmart_products
+            SET branch_id = ?, name = ?, category = ?, category_id = ?, price = ?, wholesale_price = ?, cost_price = ?,
+                unit = ?, is_scale_item = ?, plu = ?, allow_price_override = ?, expiry_date = ?, updated_at = NOW()
+            WHERE TRIM(barcode) = ? AND id != ? AND is_active = 1
+          `, [
+            product.branch_id || 'ALL',
+            product.name,
+            catName,
+            String(safeCategoryId),
+            safePrice,
+            safeWholesale,
+            safeCost,
+            safeUnit,
+            product.is_scale_item ? 1 : 0,
+            product.plu || null,
+            allowOverride,
+            product.expiry_date || null,
+            safeBarcode,
+            String(product.id)
+          ]).catch(() => {});
+        }
 
         if (Math.abs(stockDiff) > 0.0001) {
           await pool.query(`
@@ -2204,6 +2233,7 @@ ipcMain.handle('get-categories', async () => {
       }
     } catch (e: any) {
       console.warn('[update-product] Remote push error, will retry on next sync:', e.message);
+      recordAppError('update-product', e?.message || String(e), e?.stack);
       // Do NOT mark synced=1 on failure - leave synced=0 so pushUnsyncedData retries it
     }
 

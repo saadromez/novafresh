@@ -466,15 +466,15 @@ export default function ProductsView({ products, loadProducts, currentUser }: an
                 </div>
                 <div>
                   <label className="text-xs font-semibold text-gray-500 mb-1 block">Cost Price (Rs)</label>
-                  <input type="number" className={inp} value={newProduct.cost_price || ''} onChange={e => setNewProduct({...newProduct, cost_price: Number(e.target.value)})} />
+                  <input type="number" step="any" className={inp} value={newProduct.cost_price || ''} onChange={e => setNewProduct({...newProduct, cost_price: Number(e.target.value)})} />
                 </div>
                 <div>
                   <label className="text-xs font-semibold text-brand-primary mb-1 block">Sale Price (Rs) *</label>
-                  <input type="number" className="w-full border border-brand-primary/30 rounded-xl px-4 py-3 outline-none font-bold text-brand-primary bg-brand-primary/5" value={newProduct.price || ''} onChange={e => setNewProduct({...newProduct, price: Number(e.target.value)})} required />
+                  <input type="number" step="any" className="w-full border border-brand-primary/30 rounded-xl px-4 py-3 outline-none font-bold text-brand-primary bg-brand-primary/5" value={newProduct.price || ''} onChange={e => setNewProduct({...newProduct, price: Number(e.target.value)})} required />
                 </div>
                 <div>
                   <label className="text-xs font-semibold text-amber-500 mb-1 block">Wholesale (Rs)</label>
-                  <input type="number" className="w-full border border-amber-300 rounded-xl px-4 py-3 outline-none font-bold text-amber-700 bg-amber-50/50" value={newProduct.wholesale_price || ''} onChange={e => setNewProduct({...newProduct, wholesale_price: Number(e.target.value)})} placeholder="Wholesale" />
+                  <input type="number" step="any" className="w-full border border-amber-300 rounded-xl px-4 py-3 outline-none font-bold text-amber-700 bg-amber-50/50" value={newProduct.wholesale_price || ''} onChange={e => setNewProduct({...newProduct, wholesale_price: Number(e.target.value)})} placeholder="Wholesale" />
                 </div>
                 <div>
                   <label className="text-xs font-semibold text-gray-500 mb-1 block">Stock *</label>

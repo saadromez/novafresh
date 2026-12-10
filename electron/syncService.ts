@@ -486,6 +486,112 @@ export function setTerminalConfig(db: Database.Database, key: string, value: str
   db.prepare('INSERT OR REPLACE INTO terminal_config (key, value) VALUES (?, ?)').run(key, String(value));
 }
 
+// Push unsynced local product edits to MariaDB (and sync active duplicate-barcode siblings if any)
+async function pushUnsyncedProducts(db: Database.Database, pool: any, allowFullSeed: boolean = false) {
+  try {
+    let shouldPushAll = false;
+    let remoteProdCount = 0;
+    const localProdCount: any = db.prepare('SELECT COUNT(*) as cnt FROM products').get();
+    if (allowFullSeed) {
+      const [remoteProdCountRows]: any = await pool.query('SELECT COUNT(*) as cnt FROM novafreshmart_products');
+      remoteProdCount = Number(remoteProdCountRows?.[0]?.cnt || 0);
+      shouldPushAll = remoteProdCount === 0 && (localProdCount?.cnt || 0) > 0;
+    }
+
+    const prodsToPush: any[] = shouldPushAll
+      ? db.prepare('SELECT * FROM products').all()
+      : db.prepare('SELECT * FROM products WHERE synced = 0 OR synced IS NULL').all();
+
+    if (prodsToPush.length === 0) return;
+    if (allowFullSeed) {
+      syncLog(`[PUSH] Products: remote=${remoteProdCount} local=${localProdCount?.cnt} toSync=${prodsToPush.length} pushAll=${shouldPushAll}`);
+    } else {
+      syncLog(`[PUSH] Flushing ${prodsToPush.length} unsynced local product edit(s) before catalog pull`);
+    }
+
+    for (const p of prodsToPush) {
+      const allowOverride = p.allow_price_override !== 0 && p.allow_price_override !== false ? 1 : 0;
+      const catRow: any = p.category_id ? db.prepare('SELECT name FROM categories WHERE id = ?').get(p.category_id) : null;
+      const catName = catRow?.name || 'General';
+      const safeUnit = (p.unit && !/^\d+$/.test(String(p.unit).trim())) ? p.unit : 'pc';
+      const cleanBarcode = p.barcode ? String(p.barcode).trim() : '';
+      try {
+        await pool.query(`
+          INSERT INTO novafreshmart_products (
+            id, branch_id, barcode, name, category, category_id, price, wholesale_price, cost_price, stock, unit, is_scale_item, plu, allow_price_override, expiry_date, is_active
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+          ON DUPLICATE KEY UPDATE
+            branch_id = VALUES(branch_id),
+            barcode = VALUES(barcode),
+            name = VALUES(name),
+            category = VALUES(category),
+            category_id = VALUES(category_id),
+            price = VALUES(price),
+            wholesale_price = VALUES(wholesale_price),
+            cost_price = VALUES(cost_price),
+            stock = VALUES(stock),
+            unit = VALUES(unit),
+            is_scale_item = VALUES(is_scale_item),
+            plu = VALUES(plu),
+            allow_price_override = VALUES(allow_price_override),
+            expiry_date = VALUES(expiry_date),
+            is_active = 1,
+            updated_at = NOW()
+        `, [
+          String(p.id),
+          p.branch_id || 'ALL',
+          cleanBarcode,
+          p.name,
+          catName,
+          String(p.category_id || 1),
+          Number(p.price || 0),
+          Number(p.wholesale_price || 0),
+          Number(p.cost_price || 0),
+          Number(p.stock || 0),
+          safeUnit,
+          p.is_scale_item ? 1 : 0,
+          p.plu || null,
+          allowOverride,
+          p.expiry_date || null
+        ]);
+
+        if (!shouldPushAll && cleanBarcode) {
+          await pool.query(`
+            UPDATE novafreshmart_products
+            SET branch_id = ?, name = ?, category = ?, category_id = ?, price = ?, wholesale_price = ?, cost_price = ?,
+                unit = ?, is_scale_item = ?, plu = ?, allow_price_override = ?, expiry_date = ?, updated_at = NOW()
+            WHERE TRIM(barcode) = ? AND id != ? AND is_active = 1
+          `, [
+            p.branch_id || 'ALL',
+            p.name,
+            catName,
+            String(p.category_id || 1),
+            Number(p.price || 0),
+            Number(p.wholesale_price || 0),
+            Number(p.cost_price || 0),
+            safeUnit,
+            p.is_scale_item ? 1 : 0,
+            p.plu || null,
+            allowOverride,
+            p.expiry_date || null,
+            cleanBarcode,
+            String(p.id)
+          ]).catch(() => {});
+        }
+
+        db.prepare('UPDATE products SET synced = 1 WHERE id = ?').run(p.id);
+        syncLog(`[PUSH] Product OK: id=${p.id} "${p.name}"`);
+      } catch (prodErr: any) {
+        syncLog(`[PUSH] ERROR product id=${p.id} "${p.name}": ${prodErr.message}`);
+        console.warn('[Sync] Failed to push product', p.id, p.name, ':', prodErr.message);
+      }
+    }
+    await pool.query("INSERT INTO novafreshmart_settings (key_name, value_text, updated_at) VALUES ('catalog_last_updated', NOW(), NOW()) ON DUPLICATE KEY UPDATE value_text = NOW(), updated_at = NOW()").catch(() => {});
+  } catch (err) {
+    console.warn('[Sync] Could not push products to remote:', err);
+  }
+}
+
 // Push local unsynced records to MariaDB
 export async function pushUnsyncedData(db: Database.Database) {
   const isOnline = await checkRemoteConnection();
@@ -1066,77 +1172,7 @@ export async function pushUnsyncedData(db: Database.Database) {
   }
 
   // 7. Push local products to remote MariaDB
-  try {
-    const [remoteProdCountRows]: any = await pool.query('SELECT COUNT(*) as cnt FROM novafreshmart_products');
-    const remoteProdCount = Number(remoteProdCountRows?.[0]?.cnt || 0);
-    const localProdCount: any = db.prepare('SELECT COUNT(*) as cnt FROM products').get();
-
-    // If remote has no products, push ALL local products so remote is seeded
-    const shouldPushAll = remoteProdCount === 0 && (localProdCount?.cnt || 0) > 0;
-    const prodsToPush: any[] = shouldPushAll
-      ? db.prepare('SELECT * FROM products').all()
-      : db.prepare('SELECT * FROM products WHERE synced = 0 OR synced IS NULL').all();
-
-    syncLog(`[PUSH] Products: remote=${remoteProdCount} local=${localProdCount?.cnt} toSync=${prodsToPush.length} pushAll=${shouldPushAll}`);
-
-    for (const p of prodsToPush) {
-      const allowOverride = p.allow_price_override !== 0 && p.allow_price_override !== false ? 1 : 0;
-      const catRow: any = p.category_id ? db.prepare('SELECT name FROM categories WHERE id = ?').get(p.category_id) : null;
-      const catName = catRow?.name || 'General';
-      try {
-        await pool.query(`
-          INSERT INTO novafreshmart_products (
-            id, branch_id, barcode, name, category, category_id, price, wholesale_price, cost_price, stock, unit, is_scale_item, plu, allow_price_override, expiry_date, is_active
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-          ON DUPLICATE KEY UPDATE
-            branch_id = VALUES(branch_id),
-            barcode = VALUES(barcode),
-            name = VALUES(name),
-            category = VALUES(category),
-            category_id = VALUES(category_id),
-            price = VALUES(price),
-            wholesale_price = VALUES(wholesale_price),
-            cost_price = VALUES(cost_price),
-            stock = VALUES(stock),
-            unit = VALUES(unit),
-            is_scale_item = VALUES(is_scale_item),
-            plu = VALUES(plu),
-            allow_price_override = VALUES(allow_price_override),
-            expiry_date = VALUES(expiry_date),
-            is_active = 1,
-            updated_at = NOW()
-        `, [
-          String(p.id),
-          p.branch_id || 'ALL',
-          p.barcode || '',
-          p.name,
-          catName,
-          String(p.category_id || 1),
-          Number(p.price || 0),
-          Number(p.wholesale_price || 0),
-          Number(p.cost_price || 0),
-          Number(p.stock || 0),
-          (p.unit && !/^\d+$/.test(String(p.unit).trim())) ? p.unit : 'pc',
-          p.is_scale_item ? 1 : 0,
-          p.plu || null,
-          allowOverride,
-          p.expiry_date || null
-        ]);
-        // Only mark synced=1 after confirmed remote write
-        db.prepare('UPDATE products SET synced = 1 WHERE id = ?').run(p.id);
-        syncLog(`[PUSH] Product OK: id=${p.id} "${p.name}"`);
-      } catch (prodErr: any) {
-        syncLog(`[PUSH] ERROR product id=${p.id} "${p.name}": ${prodErr.message}`);
-        console.warn('[Sync] Failed to push product', p.id, p.name, ':', prodErr.message);
-        // Leave synced=0 so it retries next cycle
-      }
-    }
-    if (prodsToPush.length > 0) {
-      await pool.query("INSERT INTO novafreshmart_settings (key_name, value_text, updated_at) VALUES ('catalog_last_updated', NOW(), NOW()) ON DUPLICATE KEY UPDATE value_text = NOW(), updated_at = NOW()").catch(() => {});
-    }
-  } catch (err) {
-    console.warn('[Sync] Could not push products to remote:', err);
-  }
+  await pushUnsyncedProducts(db, pool, true);
 
   // 8. Push local promotions & promotional discount rules to remote MariaDB
   try {
@@ -1956,11 +1992,12 @@ export async function pullLatestData(db: Database.Database) {
     console.warn('[Sync] Could not pull remote brands:', err.message);
   }
 
-  // 3. Pull all active products so all devices have full catalog
+  // 3. Pull all active products so all devices have full catalog (oldest updated_at first so newest edits win on duplicates)
   try {
     const [remoteProds]: any = await pool.query(`
       SELECT * FROM novafreshmart_products 
       WHERE is_active = 1
+      ORDER BY updated_at ASC, CAST(id AS UNSIGNED) ASC
     `);
     syncLog(`[PULL] Pulled ${remoteProds ? remoteProds.length : 0} active products from cloud`);
 
@@ -2063,17 +2100,21 @@ export async function pullLatestData(db: Database.Database) {
               localCatId = safeFallbackCatId;
             }
 
-            // Check if product already exists locally
+            // Check if product already exists locally (prefer exact ID before barcode fallback)
             let localMatch: any = null;
-            if (p.barcode && String(p.barcode).trim()) {
-              localMatch = findByBarcode.get(String(p.barcode).trim());
-            }
-            if (!localMatch && !isNaN(prodId)) {
+            if (!isNaN(prodId)) {
               localMatch = findById.get(prodId);
+            }
+            if (!localMatch && p.barcode && String(p.barcode).trim()) {
+              localMatch = findByBarcode.get(String(p.barcode).trim());
             }
 
             if (localMatch) {
-              // Always update product with authoritative cloud catalog data
+              // Never overwrite pending local product edits waiting to push
+              if (localMatch.synced === 0) {
+                continue;
+              }
+              // Update product with authoritative cloud catalog data
               updateProd.run(
                 p.name,
                 Number(p.price || 0),
@@ -3673,9 +3714,10 @@ export async function checkAndSyncCatalogLive(db: Database.Database, fromFullSyn
     if (!latestTs) return;
 
     if (!lastKnownCatalogUpdate) {
-      // Cold-start parity check: pull immediately so terminal has everything added while it was closed
+      // Cold-start parity check: push any unsynced edits first, then pull cloud catalog
       isLiveCatalogSyncing = true;
       syncLog('[LiveWatcher] Initial parity check on boot, pulling cloud catalog...');
+      await pushUnsyncedProducts(db, pool, false);
       await pullLatestData(db);
       lastKnownCatalogUpdate = latestTs;
       BrowserWindow.getAllWindows().forEach(w => {
@@ -3690,6 +3732,7 @@ export async function checkAndSyncCatalogLive(db: Database.Database, fromFullSyn
     if (latestTs !== lastKnownCatalogUpdate) {
       isLiveCatalogSyncing = true;
       syncLog(`[LiveWatcher] Cloud catalog change detected (${latestTs} vs ${lastKnownCatalogUpdate}), pulling updates...`);
+      await pushUnsyncedProducts(db, pool, false);
       await pullLatestData(db);
       lastKnownCatalogUpdate = latestTs;
       BrowserWindow.getAllWindows().forEach(w => {
