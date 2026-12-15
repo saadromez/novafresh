@@ -88,13 +88,16 @@ export default function ExpiryPrintModal({
   };
 
   const currentDateStr = new Date().toLocaleDateString('en-GB', {
+    timeZone: 'Asia/Colombo',
     day: '2-digit',
     month: 'short',
     year: 'numeric'
   });
   const currentTimeStr = new Date().toLocaleTimeString('en-US', {
+    timeZone: 'Asia/Colombo',
     hour: '2-digit',
-    minute: '2-digit'
+    minute: '2-digit',
+    hour12: true
   });
 
   return (

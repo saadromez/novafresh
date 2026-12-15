@@ -24,11 +24,31 @@ export function getSriLankaNowString(dateInput: Date | string | number = new Dat
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
-    hour12: false
+    hourCycle: 'h23'
   });
   const parts = formatter.formatToParts(d);
   const get = (type: string) => parts.find(p => p.type === type)?.value || '00';
   return `${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')}:${get('second')}`;
+}
+
+/**
+ * Parses naive DB timestamp strings ('YYYY-MM-DD HH:mm:ss') explicitly as Sri Lanka time (+05:30)
+ * so report date-range filtering works identically regardless of Windows PC timezone.
+ */
+export function parseSriLankaDate(dateInput: any): Date {
+  if (dateInput instanceof Date) return dateInput;
+  if (typeof dateInput === 'string') {
+    const trimmed = dateInput.trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      return new Date(`${trimmed}T00:00:00+05:30`);
+    }
+    if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?$/.test(trimmed)) {
+      const normalized = trimmed.replace(' ', 'T');
+      const withSec = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(normalized) ? `${normalized}:00` : normalized;
+      return new Date(`${withSec}+05:30`);
+    }
+  }
+  return new Date(dateInput);
 }
 
 /**

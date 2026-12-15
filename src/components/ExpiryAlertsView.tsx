@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { AlertTriangle, Clock, Package, Printer } from 'lucide-react';
 import ExpiryPrintModal, { type ExpiryAlertItem } from './ExpiryPrintModal';
+import { formatSriLankaDateTime } from '../utils/dateUtils';
 
 const DAYS: { days: number; label: string }[] = [
   { days: 1, label: 'Today (1d)' },
@@ -166,7 +167,7 @@ export default function ExpiryAlertsView({ currentUser }: { currentUser?: any })
                 <p className="text-xs text-gray-500 mt-1">{a.detail}</p>
               </div>
               <div className="font-black text-sm text-brand-dark">{a.stock} units</div>
-              <div className="text-sm font-medium text-gray-600">{new Date(a.expiryDate).toLocaleDateString()}</div>
+              <div className="text-sm font-medium text-gray-600">{formatSriLankaDateTime(a.expiryDate, { dateOnly: true })}</div>
               <div>
                 <span className={`text-xs font-bold px-2.5 py-1 rounded-full ${badge(a.daysLeft)}`}>
                   {a.daysLeft <= 0 ? `Expired ${Math.abs(a.daysLeft)}d ago` : `${a.daysLeft}d left`}

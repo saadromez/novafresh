@@ -3860,14 +3860,15 @@ export async function logTerminalActivity(db: Database.Database, data: { action_
     try {
       const pool = getRemotePool();
       await pool.query(`
-        INSERT INTO novafreshmart_terminal_logs (branch_id, terminal_id, username, action_type, details)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO novafreshmart_terminal_logs (branch_id, terminal_id, username, action_type, details, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
       `, [
         data.branchId || config.current_branch_id || 'BR-MAIN',
         data.terminalId || config.current_terminal_id || 'TERM-01',
         data.username || data.cashier || 'System',
         data.action_type || data.action || 'ACTION',
-        data.details || ''
+        data.details || '',
+        getSriLankaNowString()
       ]);
     } catch (e) {
       console.warn('Could not write remote terminal log:', e);

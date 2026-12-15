@@ -6,7 +6,7 @@ import {
   Building2, ChevronRight, CheckCircle, RefreshCw,
   Banknote, Landmark, Ticket
 } from 'lucide-react';
-import { formatSriLankaDateTime } from '../utils/dateUtils';
+import { formatSriLankaDateTime, toSriLankaYMD, parseSriLankaDate } from '../utils/dateUtils';
 import { isBranchAllowed, isProductBranchAllowed } from '../utils/branchAccess';
 
 export type ReportType = 
@@ -143,50 +143,56 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
     }
   };
 
-  // Date range calculation
+  // Date range calculation (always in Sri Lanka UTC+05:30 regardless of PC timezone)
   const { startDate, endDate, dateLabel } = useMemo(() => {
-    const now = new Date();
-    let s = new Date();
-    let e = new Date();
+    const todayYmd = toSriLankaYMD(new Date());
+    const shiftYmd = (ymd: string, deltaDays: number) => {
+      const base = new Date(`${ymd}T12:00:00+05:30`);
+      base.setUTCDate(base.getUTCDate() + deltaDays);
+      return toSriLankaYMD(base);
+    };
 
     if (datePeriod === 'today') {
-      s.setHours(0, 0, 0, 0);
-      e.setHours(23, 59, 59, 999);
-      return { startDate: s, endDate: e, dateLabel: 'Today (' + s.toLocaleDateString() + ')' };
+      const s = new Date(`${todayYmd}T00:00:00+05:30`);
+      const e = new Date(`${todayYmd}T23:59:59.999+05:30`);
+      return { startDate: s, endDate: e, dateLabel: 'Today (' + formatSriLankaDateTime(s, { dateOnly: true }) + ')' };
     }
     if (datePeriod === 'yesterday') {
-      s.setDate(s.getDate() - 1);
-      s.setHours(0, 0, 0, 0);
-      e.setDate(e.getDate() - 1);
-      e.setHours(23, 59, 59, 999);
-      return { startDate: s, endDate: e, dateLabel: 'Yesterday (' + s.toLocaleDateString() + ')' };
+      const yYmd = shiftYmd(todayYmd, -1);
+      const s = new Date(`${yYmd}T00:00:00+05:30`);
+      const e = new Date(`${yYmd}T23:59:59.999+05:30`);
+      return { startDate: s, endDate: e, dateLabel: 'Yesterday (' + formatSriLankaDateTime(s, { dateOnly: true }) + ')' };
     }
     if (datePeriod === 'week') {
-      s.setDate(s.getDate() - 7);
-      s.setHours(0, 0, 0, 0);
-      e.setHours(23, 59, 59, 999);
-      return { startDate: s, endDate: e, dateLabel: 'Last 7 Days (' + s.toLocaleDateString() + ' - ' + e.toLocaleDateString() + ')' };
+      const wYmd = shiftYmd(todayYmd, -7);
+      const s = new Date(`${wYmd}T00:00:00+05:30`);
+      const e = new Date(`${todayYmd}T23:59:59.999+05:30`);
+      return { startDate: s, endDate: e, dateLabel: 'Last 7 Days (' + formatSriLankaDateTime(s, { dateOnly: true }) + ' - ' + formatSriLankaDateTime(e, { dateOnly: true }) + ')' };
     }
     if (datePeriod === 'month') {
-      s = new Date(now.getFullYear(), now.getMonth(), 1);
-      e = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59);
-      return { startDate: s, endDate: e, dateLabel: 'This Month (' + s.toLocaleDateString('en-US', { month: 'short', year: 'numeric' }) + ')' };
+      const [yr, mo] = todayYmd.split('-').map(Number);
+      const monthStartYmd = `${yr}-${String(mo).padStart(2, '0')}-01`;
+      const lastDay = new Date(Date.UTC(yr, mo, 0)).getUTCDate();
+      const monthEndYmd = `${yr}-${String(mo).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+      const s = new Date(`${monthStartYmd}T00:00:00+05:30`);
+      const e = new Date(`${monthEndYmd}T23:59:59.999+05:30`);
+      return { startDate: s, endDate: e, dateLabel: 'This Month (' + s.toLocaleDateString('en-US', { timeZone: 'Asia/Colombo', month: 'short', year: 'numeric' }) + ')' };
     }
     if (datePeriod === 'custom' && customStart && customEnd) {
-      s = new Date(customStart + 'T00:00:00');
-      e = new Date(customEnd + 'T23:59:59');
-      return { startDate: s, endDate: e, dateLabel: s.toLocaleDateString() + ' to ' + e.toLocaleDateString() };
+      const s = new Date(`${customStart}T00:00:00+05:30`);
+      const e = new Date(`${customEnd}T23:59:59.999+05:30`);
+      return { startDate: s, endDate: e, dateLabel: formatSriLankaDateTime(s, { dateOnly: true }) + ' to ' + formatSriLankaDateTime(e, { dateOnly: true }) };
     }
     // all time
-    s = new Date('2020-01-01T00:00:00');
-    e = new Date('2099-12-31T23:59:59');
+    const s = new Date('2020-01-01T00:00:00+05:30');
+    const e = new Date('2099-12-31T23:59:59+05:30');
     return { startDate: s, endDate: e, dateLabel: 'All Recorded Time' };
   }, [datePeriod, customStart, customEnd]);
 
   // Filtered invoices by date
   const periodInvoices = useMemo(() => {
     return invoices.filter((inv: any) => {
-      const d = new Date(inv.created_at);
+      const d = parseSriLankaDate(inv.created_at);
       return d >= startDate && d <= endDate;
     });
   }, [invoices, startDate, endDate]);
@@ -194,7 +200,7 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
   // Filtered inventory movements by date
   const periodMovements = useMemo(() => {
     return movements.filter((m: any) => {
-      const d = new Date(m.created_at);
+      const d = parseSriLankaDate(m.created_at);
       return d >= startDate && d <= endDate;
     });
   }, [movements, startDate, endDate]);
@@ -726,7 +732,7 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
         });
       }
     });
-    return list.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+    return list.sort((a, b) => parseSriLankaDate(b.date).getTime() - parseSriLankaDate(a.date).getTime());
   }, [periodInvoices]);
 
   // -------------------------------------------------------------
@@ -736,7 +742,7 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
     const storeName = settings.storeName || 'Nova FreshMart';
     const storeTagline = settings.tagline || 'Supermarket Retail Management System';
     const storePhone = settings.phone || '011-2345678';
-    const printTime = new Date().toLocaleString();
+    const printTime = formatSriLankaDateTime(new Date());
     const currentUserLabel = currentUser?.username || 'Administrator';
 
     let reportTitle = '';
@@ -1205,7 +1211,7 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
           <tbody>
             ${refundExchangeData.map(item => `
               <tr>
-                <td>${new Date(item.date).toLocaleString()}</td>
+                <td>${formatSriLankaDateTime(item.date)}</td>
                 <td><strong>${item.invoice_no}</strong></td>
                 <td>${item.parent_invoice_id}</td>
                 <td><span class="badge ${item.sale_type === 'REFUND' ? 'badge-danger' : 'badge-warning'}">${item.sale_type}</span></td>
@@ -2301,7 +2307,7 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
                 <tbody className="divide-y divide-slate-100">
                   {applySearch(refundExchangeData, ['invoice_no', 'parent_invoice_id', 'returned_items_desc', 'cashier']).map(row => (
                     <tr key={row.id} className="hover:bg-slate-50">
-                      <td className="py-2.5 px-3 text-slate-500">{new Date(row.date).toLocaleString()}</td>
+                      <td className="py-2.5 px-3 text-slate-500">{formatSriLankaDateTime(row.date)}</td>
                       <td className="py-2.5 px-3 font-mono font-bold text-red-700">{row.invoice_no}</td>
                       <td className="py-2.5 px-3 font-mono text-slate-600">{row.parent_invoice_id}</td>
                       <td className="py-2.5 px-3">

@@ -870,14 +870,14 @@ export default function ProductsView({ products, loadProducts, currentUser }: an
                           </div>
                         </div>
                       </td>
-                      <td className="px-3 py-2 font-mono text-[11px]">
-                        <div className="font-bold text-slate-700">{p.item_code || '-'}</div>
-                        <div className="text-slate-400 text-[10px] tracking-tight">{p.barcode || '-'}</div>
+                      <td className="px-3 py-2 font-mono text-xs">
+                        <div className="font-bold text-slate-900">{p.item_code || '-'}</div>
+                        <div className="text-slate-900 text-[13px] font-bold tracking-normal">{p.barcode || '-'}</div>
                       </td>
-                      <td className="px-3 py-2 text-slate-600 font-semibold truncate text-[11px]">
+                      <td className="px-3 py-2 text-slate-900 font-bold truncate text-xs">
                         {p.category_name || '-'}
                       </td>
-                      <td className="px-3 py-2 text-right font-medium text-slate-500 font-mono text-xs">
+                      <td className="px-3 py-2 text-right font-bold text-slate-900 font-mono text-xs">
                         Rs. {Number(p.cost_price || 0).toFixed(2)}
                       </td>
                       <td className="px-3 py-2 text-right font-black text-slate-900 font-mono text-xs">
@@ -899,17 +899,17 @@ export default function ProductsView({ products, loadProducts, currentUser }: an
                             <button 
                               onClick={() => handleEditProduct(p)} 
                               title="Edit Product"
-                              className="text-slate-400 hover:text-emerald-700 hover:bg-emerald-50 p-1 rounded-md transition-colors cursor-pointer"
+                              className="text-slate-800 hover:text-emerald-700 hover:bg-emerald-50 p-1 rounded-md transition-colors cursor-pointer"
                             >
-                              <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>
+                              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>
                             </button>
                             {isAdmin && (
                               <button 
                                 onClick={() => handleDeleteProduct(p.id)} 
                                 title="Delete Product (Admin Only)" 
-                                className="text-slate-400 hover:text-rose-600 hover:bg-rose-50 p-1 rounded-md transition-colors cursor-pointer"
+                                className="text-slate-800 hover:text-rose-600 hover:bg-rose-50 p-1 rounded-md transition-colors cursor-pointer"
                               >
-                                <Trash2 size={14} />
+                                <Trash2 size={15} />
                               </button>
                             )}
                           </div>

@@ -63,17 +63,17 @@ const parseSqliteUtc = (dStr: any): Date => {
 
 const LiveHeaderClock = React.memo(() => {
   const [liveClock, setLiveClock] = useState(() =>
-    new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+    new Date().toLocaleTimeString('en-US', { timeZone: 'Asia/Colombo', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true })
   );
   const [liveDate, setLiveDate] = useState(() =>
-    new Date().toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })
+    new Date().toLocaleDateString('en-US', { timeZone: 'Asia/Colombo', weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })
   );
 
   useEffect(() => {
     const timer = setInterval(() => {
       const d = new Date();
-      setLiveClock(d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
-      setLiveDate(d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }));
+      setLiveClock(d.toLocaleTimeString('en-US', { timeZone: 'Asia/Colombo', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true }));
+      setLiveDate(d.toLocaleDateString('en-US', { timeZone: 'Asia/Colombo', weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }));
     }, 1000);
     return () => clearInterval(timer);
   }, []);
@@ -746,7 +746,7 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
       const slip = {
         id: saveRes.id,
         ...handoverData,
-        handoverTime: new Date().toLocaleString()
+        handoverTime: formatSriLankaDateTime(new Date())
       };
 
       setHandoverSuccessSlip(slip);
@@ -4216,7 +4216,7 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
                             </span>
                             {promo.start_date && promo.end_date && (
                               <span className="text-slate-400 text-[11px]">
-                                Valid: {new Date(promo.start_date).toLocaleDateString()} - {new Date(promo.end_date).toLocaleDateString()}
+                                Valid: {formatSriLankaDateTime(promo.start_date, { dateOnly: true })} - {formatSriLankaDateTime(promo.end_date, { dateOnly: true })}
                               </span>
                             )}
                           </div>
@@ -4921,7 +4921,7 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
                 </span>
                 <span className="text-[11px] text-amber-600 font-bold flex items-center gap-1">
                   <Clock size={12} />
-                  Locked at {lockTime ? lockTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Now'}
+                  Locked at {lockTime ? formatSriLankaDateTime(lockTime, { timeOnly: true, showSeconds: false }) : 'Now'}
                 </span>
               </div>
 

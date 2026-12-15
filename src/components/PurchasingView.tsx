@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react'
 import { Package, Plus, X, Search, Check, Clock, AlertCircle, FileText, Eye, ShieldCheck, CheckCircle2, XCircle, Trash2 } from 'lucide-react'
 import SearchableSelect from './SearchableSelect'
+import { formatSriLankaDateTime } from '../utils/dateUtils'
 
 export default function PurchasingView({ suppliers, products, loadProducts, loadSuppliers, handleAddSupplier, newSupplier, setNewSupplier, currentUser, onDirectRestock }: any) {
   const [pos, setPos] = useState<any[]>([])
@@ -678,7 +679,7 @@ export default function PurchasingView({ suppliers, products, loadProducts, load
                     <div>{g.supplier_name || '-'}</div>
                     {g.supplier_invoice_no && <div className="text-[10px] text-slate-400">Inv: {g.supplier_invoice_no}</div>}
                   </td>
-                  <td className="py-4 px-4 text-xs text-slate-600">{new Date(g.received_at || g.created_at || Date.now()).toLocaleDateString()}</td>
+                  <td className="py-4 px-4 text-xs text-slate-600">{formatSriLankaDateTime(g.received_at || g.created_at || new Date(), { dateOnly: true })}</td>
                   <td className="py-4 px-4">
                     {getStatusBadge(g.status || 'APPROVED')}
                     {g.approved_by && <div className="text-[10px] text-emerald-700 font-bold mt-0.5">By: {g.approved_by}</div>}

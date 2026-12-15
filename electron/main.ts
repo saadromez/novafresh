@@ -4789,13 +4789,14 @@ ipcMain.handle('record-shift-handover', async (_, data: any) => {
     const branchId = data.branchId || config.current_branch_id || 'BR-MAIN';
     const terminalId = data.terminalId || config.current_terminal_id || 'TERM-01';
 
+    const nowHandoverStr = getSriLankaNowString();
     const stmt = db.prepare(`
       INSERT INTO shift_handovers (
         session_id, branch_id, terminal_id, outgoing_cashier, incoming_cashier,
         shift_started_at, handover_time, bills_count, cash_sales, card_sales, other_sales,
         total_sales, opening_float, expected_drawer_cash, counted_cash, cash_variance,
         handover_notes, synced
-      ) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
     `);
 
     const res = stmt.run(
@@ -4804,7 +4805,8 @@ ipcMain.handle('record-shift-handover', async (_, data: any) => {
       terminalId,
       data.outgoingCashier || 'Cashier',
       data.incomingCashier || 'Cashier',
-      data.shiftStartedAt || getSriLankaNowString(),
+      data.shiftStartedAt || nowHandoverStr,
+      nowHandoverStr,
       Number(data.billsCount || 0),
       Number(data.cashSales || 0),
       Number(data.cardSales || 0),
@@ -7657,7 +7659,7 @@ ipcMain.handle('add-promotion', (_, promo) => {
                   type: r.type,
                   amount: Number(r.amount || 0),
                   notes: r.notes || null,
-                  created_at: r.created_at ? new Date(r.created_at).toISOString().slice(0, 19).replace('T', ' ') : new Date().toISOString().slice(0, 19).replace('T', ' ')
+                  created_at: r.created_at ? (typeof r.created_at === 'string' ? r.created_at.replace('T', ' ').slice(0, 19) : getSriLankaNowString(r.created_at)) : getSriLankaNowString()
                 });
               }
             })();
@@ -8580,7 +8582,8 @@ ipcMain.handle('get-expenses', (_, { startDate, endDate }) => {
     const config = getTerminalConfig(db);
     const branchId = config.current_branch_id || 'BR-MAIN';
     const terminalId = config.current_terminal_id || 'TERM-01';
-    const res = db.prepare("INSERT INTO expenses (amount, category, description, created_by, branch_id, terminal_id, synced) VALUES (?, ?, ?, ?, ?, ?, 0)").run(amount, category, description, created_by, branchId, terminalId);
+    const nowSriLanka = getSriLankaNowString();
+    const res = db.prepare("INSERT INTO expenses (amount, category, description, created_by, branch_id, terminal_id, date, synced) VALUES (?, ?, ?, ?, ?, ?, ?, 0)").run(amount, category, description, created_by, branchId, terminalId, nowSriLanka);
     const expenseId = res.lastInsertRowid;
     const remoteId = `EXP-${branchId}-${terminalId}-${expenseId}`;
     db.prepare("UPDATE expenses SET remote_id = ? WHERE id = ?").run(remoteId, expenseId);
@@ -8592,13 +8595,13 @@ ipcMain.handle('get-expenses', (_, { startDate, endDate }) => {
         if (pool) {
           await pool.query(`
             INSERT INTO novafreshmart_expenses (id, branch_id, terminal_id, amount, category, description, created_by, date)
-            VALUES (?, ?, ?, ?, ?, ?, ?, NOW())
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE
               amount = VALUES(amount),
               category = VALUES(category),
               description = VALUES(description),
               updated_at = NOW()
-          `, [remoteId, branchId, terminalId, Number(amount || 0), category || 'General', description || '', created_by || 'Cashier']);
+          `, [remoteId, branchId, terminalId, Number(amount || 0), category || 'General', description || '', created_by || 'Cashier', nowSriLanka]);
           db.prepare("UPDATE expenses SET synced = 1 WHERE id = ?").run(expenseId);
         }
       } catch (e) {

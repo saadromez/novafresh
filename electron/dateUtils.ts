@@ -19,7 +19,7 @@ export function getSriLankaNowString(dateInput: Date | string | number = new Dat
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
-    hour12: false
+    hourCycle: 'h23'
   });
   const parts = formatter.formatToParts(d);
   const get = (type: string) => parts.find(p => p.type === type)?.value || '00';

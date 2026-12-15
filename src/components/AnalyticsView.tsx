@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { subDays, startOfDay, endOfDay, startOfWeek, startOfMonth, startOfYear } from 'date-fns';
+import { toSriLankaYMD, parseSriLankaDate } from '../utils/dateUtils';
 
 export default function AnalyticsView() {
   const [data, setData] = useState<any>(null);
@@ -56,16 +57,19 @@ export default function AnalyticsView() {
         end = endOfDay(new Date(customEnd));
       }
 
+      const startStr = `${toSriLankaYMD(start)} 00:00:00`;
+      const endStr = `${toSriLankaYMD(end)} 23:59:59`;
+
       // @ts-ignore
       const res = await window.ipcRenderer.invoke('get-analytics-by-date', { 
-        startDate: start.toISOString(), 
-        endDate: end.toISOString() 
+        startDate: startStr, 
+        endDate: endStr 
       });
       
       // @ts-ignore
       const babyRes = await window.ipcRenderer.invoke('get-baby-analytics', {
-        startDate: start.toISOString(),
-        endDate: end.toISOString()
+        startDate: startStr,
+        endDate: endStr
       });
 
       setData({
@@ -150,7 +154,7 @@ export default function AnalyticsView() {
   // Group invoices by day for revenue trend chart
   const chartDataMap: Record<string, number> = {};
   invoices.forEach((inv: any) => {
-    const d = new Date(inv.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    const d = parseSriLankaDate(inv.created_at).toLocaleDateString('en-US', { timeZone: 'Asia/Colombo', month: 'short', day: 'numeric' });
     chartDataMap[d] = (chartDataMap[d] || 0) + Number(inv.total || 0);
   });
   const chartData = Object.keys(chartDataMap).map(k => ({ name: k, total: chartDataMap[k] }));

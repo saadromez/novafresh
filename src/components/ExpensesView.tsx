@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Plus, Trash2, Calendar, DollarSign, Search, Banknote, Pencil, X } from 'lucide-react';
+import { formatSriLankaDateTime } from '../utils/dateUtils';
 
 const CATEGORIES = ['General', 'Utilities', 'Rent', 'Salaries', 'Supplies', 'Maintenance', 'Marketing', 'Other'];
 const EMPTY = { amount: '', category: 'General', description: '' };
@@ -100,7 +101,7 @@ export default function ExpensesView({ currentUser }: any) {
             <div key={ex.id} className="grid grid-cols-[1fr_1fr_2fr_1fr_80px] items-center px-5 py-3 hover:bg-gray-50 transition-colors group">
               <div className="text-xs text-gray-500 flex items-center">
                 <Calendar size={12} className="mr-1.5 text-gray-300" />
-                {new Date(ex.date).toLocaleDateString()}
+                {formatSriLankaDateTime(ex.date, { dateOnly: true })}
               </div>
               <div>
                 <span className="text-[10px] font-bold px-2 py-1 bg-brand-primary/10 text-brand-primary rounded-md uppercase tracking-wider">
