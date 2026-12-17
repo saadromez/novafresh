@@ -6612,9 +6612,10 @@ ipcMain.handle('process-grn', async (_, { poId, supplierId, totalCost, items, in
 
   const grnId = db.transaction(() => {
     // 1. Create local GRN cache
+    const nowGrnLocal = getSriLankaNowString();
     const grnRes = db.prepare(`
-      INSERT INTO grn (po_id, supplier_id, supplier_invoice_no, total_cost, total_amount, received_by, approved_by, status, items_json, synced) 
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+      INSERT INTO grn (po_id, supplier_id, supplier_invoice_no, total_cost, total_amount, received_by, approved_by, status, received_at, items_json, synced) 
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
     `).run(
       poId || null, 
       resolvedSupplierId || null, 
@@ -6624,6 +6625,7 @@ ipcMain.handle('process-grn', async (_, { poId, supplierId, totalCost, items, in
       receivedBy || 'Staff', 
       isApproved ? (approvedBy || 'Admin') : null, 
       grnStatus,
+      nowGrnLocal,
       JSON.stringify(items || [])
     )
     const newGrnId = Number(grnRes.lastInsertRowid);
@@ -6749,10 +6751,11 @@ ipcMain.handle('process-grn', async (_, { poId, supplierId, totalCost, items, in
     const isOnline = await checkRemoteConnection(5000);
     if (isOnline && grnId) {
       const pool = getRemotePool();
+      const grnReceivedAtStr = getSriLankaNowString();
       // 1. Push GRN header directly to MariaDB
       await pool.query(`
         INSERT INTO novafreshmart_grn (id, po_id, supplier_id, total_cost, received_at, status, approved_by, supplier_invoice_no, received_by, items_json)
-        VALUES (?, ?, ?, ?, NOW(), ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON DUPLICATE KEY UPDATE
           po_id = VALUES(po_id),
           supplier_id = VALUES(supplier_id),
@@ -6767,6 +6770,7 @@ ipcMain.handle('process-grn', async (_, { poId, supplierId, totalCost, items, in
         poId ? `PO-${poId}` : null,
         resolvedSupplierId ? `SUP-${resolvedSupplierId}` : null,
         Number(totalCost || 0),
+        grnReceivedAtStr,
         grnStatus,
         isApproved ? (approvedBy || 'Admin') : null,
         invoiceNo || null,

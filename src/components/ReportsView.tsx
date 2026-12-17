@@ -51,13 +51,78 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
   const [settings, setSettings] = useState<any>({});
   const [loading, setLoading] = useState<boolean>(false);
 
+  const getRangeBoundsYmd = () => {
+    const todayYmd = toSriLankaYMD(new Date());
+    const shiftYmd = (ymd: string, deltaDays: number) => {
+      const base = new Date(`${ymd}T12:00:00+05:30`);
+      base.setUTCDate(base.getUTCDate() + deltaDays);
+      return toSriLankaYMD(base);
+    };
+    if (datePeriod === 'today') return { startYmd: todayYmd, endYmd: todayYmd };
+    if (datePeriod === 'yesterday') {
+      const y = shiftYmd(todayYmd, -1);
+      return { startYmd: y, endYmd: y };
+    }
+    if (datePeriod === 'week') return { startYmd: shiftYmd(todayYmd, -7), endYmd: todayYmd };
+    if (datePeriod === 'month') {
+      const [yr, mo] = todayYmd.split('-').map(Number);
+      const lastDay = new Date(Date.UTC(yr, mo, 0)).getUTCDate();
+      return {
+        startYmd: `${yr}-${String(mo).padStart(2, '0')}-01`,
+        endYmd: `${yr}-${String(mo).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`
+      };
+    }
+    if (datePeriod === 'custom' && customStart && customEnd) {
+      return { startYmd: customStart, endYmd: customEnd };
+    }
+    return { startYmd: 'ALL', endYmd: undefined };
+  };
+
+  const loadLiveInvoicesAndMovements = async () => {
+    try {
+      let curBr = 'BR-MAIN';
+      try {
+        // @ts-ignore
+        const st = await (window.db?.getSyncStatus ? window.db.getSyncStatus() : null);
+        if (st?.config?.current_branch_id) curBr = st.config.current_branch_id;
+      } catch (_) {}
+
+      const { startYmd, endYmd } = getRangeBoundsYmd();
+      // @ts-ignore
+      const analyticsRes = await window.db.invoke('get-analytics-by-date', {
+        startDate: startYmd,
+        endDate: endYmd
+      }).catch(() => null);
+
+      let rawInvs = Array.isArray(analyticsRes?.invoices) ? analyticsRes.invoices : null;
+      if (!rawInvs) {
+        // @ts-ignore
+        const invData = await window.db.invoke('get-invoices').catch(() => []);
+        rawInvs = invData || initialInvoices || [];
+      }
+      setInvoices(rawInvs.filter((inv: any) => isBranchAllowed(currentUser, inv.branch_id, curBr)));
+
+      // @ts-ignore
+      const movData = await window.db.invoke('get-inventory-movements', {});
+      setMovements((movData || []).filter((m: any) => !m.branch_id || isBranchAllowed(currentUser, m.branch_id, curBr)));
+    } catch (_) {}
+  };
+
   useEffect(() => {
     loadSettings();
     loadAllReportData();
+  }, []);
+
+  useEffect(() => {
+    if (datePeriod === 'custom' && (!customStart || !customEnd)) return;
+    loadLiveInvoicesAndMovements();
 
     const handleSync = () => {
-      loadAllReportData();
+      loadAllReportData(true);
     };
+    const livePoll = setInterval(() => {
+      loadLiveInvoicesAndMovements();
+    }, 10000);
 
     // @ts-ignore
     window.ipcRenderer?.on('sync-data-updated', handleSync);
@@ -67,6 +132,7 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
     window.ipcRenderer?.on('sync-completed', handleSync);
 
     return () => {
+      clearInterval(livePoll);
       // @ts-ignore
       window.ipcRenderer?.off('sync-data-updated', handleSync);
       // @ts-ignore
@@ -74,7 +140,7 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
       // @ts-ignore
       window.ipcRenderer?.off('sync-completed', handleSync);
     };
-  }, []);
+  }, [datePeriod, customStart, customEnd]);
 
   const loadSettings = async () => {
     try {
@@ -84,8 +150,9 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
     } catch (_) {}
   };
 
-  const loadAllReportData = async () => {
-    setLoading(true);
+  const loadAllReportData = async (silentArg: any = false) => {
+    const silent = silentArg === true;
+    if (!silent) setLoading(true);
     try {
       if (loadInvoices) loadInvoices();
 
@@ -96,14 +163,7 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
         if (st?.config?.current_branch_id) curBr = st.config.current_branch_id;
       } catch (_) {}
       
-      // @ts-ignore
-      const invData = await window.db.invoke('get-invoices');
-      const rawInvs = invData || initialInvoices || [];
-      setInvoices(rawInvs.filter((inv: any) => isBranchAllowed(currentUser, inv.branch_id, curBr)));
-
-      // @ts-ignore
-      const movData = await window.db.invoke('get-inventory-movements', {});
-      setMovements((movData || []).filter((m: any) => !m.branch_id || isBranchAllowed(currentUser, m.branch_id, curBr)));
+      await loadLiveInvoicesAndMovements();
 
       // @ts-ignore
       const uData = await window.db.invoke('get-users');
@@ -139,7 +199,7 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
     } catch (err) {
       console.warn('Error loading report datasets:', err);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
@@ -394,7 +454,7 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
         const margin = lineTotal - lineCost;
         list.push({
           invoice_id: inv.id,
-          invoice_no: `INV-${inv.id}`,
+          invoice_no: inv.invoice_no || (String(inv.id).startsWith('INV-') ? String(inv.id) : `INV-${inv.id}`),
           created_at: inv.created_at,
           name: it.name || prod?.name || 'Product',
           barcode: it.barcode || prod?.barcode || 'N/A',
@@ -573,7 +633,7 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
       try { items = typeof inv.items === 'string' ? JSON.parse(inv.items) : (inv.items || []); } catch (_) {}
       return {
         id: inv.id,
-        invoice_no: `INV-${inv.id}`,
+        invoice_no: inv.invoice_no || (String(inv.id).startsWith('INV-') ? String(inv.id) : `INV-${inv.id}`),
         created_at: inv.created_at,
         terminal_id: inv.terminal_id || 'TERM-01',
         cashier: inv.cashier || 'Cashier',
@@ -590,7 +650,7 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
         discount: Number(inv.discount || 0),
         total: Number(inv.total || 0)
       };
-    }).sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+    }).sort((a, b) => parseSriLankaDate(b.created_at).getTime() - parseSriLankaDate(a.created_at).getTime());
   }, [periodInvoices]);
 
   const invoicesRegistrySearched = useMemo(() => {
@@ -719,7 +779,7 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
         
         list.push({
           id: inv.id,
-          invoice_no: `INV-${inv.id}`,
+          invoice_no: inv.invoice_no || (String(inv.id).startsWith('INV-') ? String(inv.id) : `INV-${inv.id}`),
           date: inv.created_at,
           parent_invoice_id: inv.parent_invoice_id ? `INV-${inv.parent_invoice_id}` : 'Direct Register',
           sale_type: type || (returnedItems.length > 0 && newItems.length > 0 ? 'EXCHANGE' : 'REFUND'),

@@ -3,6 +3,18 @@ import Database from 'better-sqlite3';
 import { getRemotePool, checkRemoteConnection, initRemoteTables, getRemoteStatus } from './remoteDb';
 import { getSriLankaNowString } from './dateUtils';
 
+function toSriLankaDbString(val: any): string {
+  if (!val) return getSriLankaNowString();
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?$/.test(trimmed)) {
+      return trimmed.replace('T', ' ').slice(0, 19);
+    }
+    return getSriLankaNowString(trimmed);
+  }
+  return getSriLankaNowString(val);
+}
+
 let syncInterval: NodeJS.Timeout | null = null;
 let isSyncing = false;
 let lastSyncTime: string | null = null;
@@ -683,7 +695,7 @@ export async function pushUnsyncedData(db: Database.Database) {
         Number(inv.balance_due || 0),
         Number(inv.change_returned || 0),
         'completed',
-        inv.created_at || new Date().toISOString().slice(0, 19).replace('T', ' '),
+        toSriLankaDbString(inv.created_at),
         itemsJsonStr,
         inv.sale_type || 'SALE',
         inv.parent_invoice_id ? String(inv.parent_invoice_id) : null
@@ -1001,7 +1013,7 @@ export async function pushUnsyncedData(db: Database.Database) {
           String(tx.type || 'CASH_IN').toUpperCase(),
           Number(tx.amount || 0),
           tx.notes || null,
-          tx.created_at ? new Date(tx.created_at).toISOString().slice(0, 19).replace('T', ' ') : new Date().toISOString().slice(0, 19).replace('T', ' ')
+          toSriLankaDbString(tx.created_at)
         ]);
 
         markTxSynced.run(txRemoteId, shiftId, tx.id);
@@ -1356,7 +1368,7 @@ export async function pushUnsyncedData(db: Database.Database) {
         exp.category || 'General',
         exp.description || '',
         exp.created_by || 'Cashier',
-        exp.date || new Date().toISOString()
+        toSriLankaDbString(exp.date)
       ]);
       db.prepare('UPDATE expenses SET synced = 1, remote_id = ? WHERE id = ?').run(expRemoteId, exp.id);
     }
@@ -1437,7 +1449,7 @@ export async function pushUnsyncedData(db: Database.Database) {
         po.created_by || 'Admin',
         po.approved_by || null,
         po.supplier_invoice_no || null,
-        po.created_at || new Date().toISOString().slice(0, 19).replace('T', ' ')
+        toSriLankaDbString(po.created_at)
       ]);
 
       const poItems: any[] = db.prepare('SELECT * FROM purchase_order_items WHERE po_id = ?').all(po.id);
@@ -1478,7 +1490,7 @@ export async function pushUnsyncedData(db: Database.Database) {
           grn.po_id ? `PO-${grn.po_id}` : null,
           grn.supplier_id ? `SUP-${grn.supplier_id}` : null,
           Number(grn.total_cost || 0),
-          grn.received_at || new Date().toISOString().slice(0, 19).replace('T', ' '),
+          toSriLankaDbString(grn.received_at),
           grn.status || 'APPROVED',
           grn.approved_by || null,
           grn.supplier_invoice_no || null,
@@ -1565,7 +1577,7 @@ export async function pushUnsyncedData(db: Database.Database) {
         Number(ctx.amount || 0),
         ctx.reference_id ? String(ctx.reference_id) : null,
         ctx.notes || '',
-        ctx.created_at || new Date().toISOString().slice(0, 19).replace('T', ' ')
+        toSriLankaDbString(ctx.created_at)
       ]);
       db.prepare('UPDATE credit_transactions SET synced = 1, remote_id = ? WHERE id = ?').run(txRemoteId, ctx.id);
     }
@@ -1607,7 +1619,7 @@ export async function pushUnsyncedData(db: Database.Database) {
           Number(ci.unit_price || 0),
           Number(ci.total_price || 0),
           ci.notes || '',
-          ci.created_at || new Date().toISOString().slice(0, 19).replace('T', ' ')
+          toSriLankaDbString(ci.created_at)
         ]);
         db.prepare('UPDATE custom_bill_items SET synced = 1, remote_id = ? WHERE id = ?').run(res.insertId, ci.id);
       }
@@ -2457,7 +2469,7 @@ export async function pullLatestData(db: Database.Database) {
 
         db.transaction(() => {
           for (const r of remoteTxs) {
-            const createdAtStr = r.created_at ? new Date(r.created_at).toISOString().slice(0, 19).replace('T', ' ') : new Date().toISOString().slice(0, 19).replace('T', ' ');
+            const createdAtStr = toSriLankaDbString(r.created_at);
             const existing: any = findLocalTx.get(r.id, r.shift_id, r.type, Number(r.amount || 0), createdAtStr);
             if (!existing) {
               const localSess: any = db.prepare('SELECT id FROM sessions WHERE remote_id = ? LIMIT 1').get(r.shift_id);
@@ -2548,7 +2560,7 @@ export async function pullLatestData(db: Database.Database) {
       const existingSessionIds = new Set(db.prepare('SELECT id FROM sessions').all().map((s: any) => s.id));
       for (const sale of remoteSales) {
         try {
-          const createdAtStr = sale.created_at ? new Date(sale.created_at).toISOString().slice(0, 19).replace('T', ' ') : new Date().toISOString().slice(0, 19).replace('T', ' ');
+          const createdAtStr = toSriLankaDbString(sale.created_at);
           let itemsJson: string | null = null;
           if (sale.items_json && typeof sale.items_json === 'string' && sale.items_json.trim()) {
             itemsJson = sale.items_json;
@@ -2774,7 +2786,7 @@ export async function pullLatestData(db: Database.Database) {
             Number(c.points || 0),
             Number(c.credit_balance || 0),
             c.barcode || '',
-            c.created_at ? String(c.created_at) : new Date().toISOString()
+            toSriLankaDbString(c.created_at)
           );
         }
       })();
@@ -3035,7 +3047,7 @@ export async function pullLatestData(db: Database.Database) {
 
           const exists = findCustom.get(ci.id, localInvId || -1, ci.item_name);
           if (!exists) {
-            const createdAtStr = ci.created_at ? new Date(ci.created_at).toISOString().slice(0, 19).replace('T', ' ') : new Date().toISOString().slice(0, 19).replace('T', ' ');
+            const createdAtStr = toSriLankaDbString(ci.created_at);
             insCustom.run(
               localInvId,
               ci.branch_id || branchId,
@@ -3154,7 +3166,7 @@ export async function pullLatestData(db: Database.Database) {
           const grnId = isNaN(Number(grn.id.replace('GRN-', ''))) ? Math.abs(hashString(grn.id)) : Number(grn.id.replace('GRN-', ''));
           const poId = grn.po_id ? (isNaN(Number(grn.po_id.replace('PO-', ''))) ? Math.abs(hashString(grn.po_id)) : Number(grn.po_id.replace('PO-', ''))) : null;
           const supId = grn.supplier_id ? (isNaN(Number(grn.supplier_id.replace('SUP-', ''))) ? Math.abs(hashString(grn.supplier_id)) : Number(grn.supplier_id.replace('SUP-', ''))) : null;
-          const receivedAtStr = grn.received_at ? new Date(grn.received_at).toISOString().slice(0, 19).replace('T', ' ') : new Date().toISOString().slice(0, 19).replace('T', ' ');
+          const receivedAtStr = toSriLankaDbString(grn.received_at);
 
           upsertGRN.run(
             grnId,
@@ -3240,7 +3252,7 @@ export async function pullLatestData(db: Database.Database) {
         for (const ctx of remoteCreditTx) {
           const txId = isNaN(Number(ctx.id.replace('CTX-', ''))) ? Math.abs(hashString(ctx.id)) : Number(ctx.id.replace('CTX-', ''));
           const acctId = isNaN(Number(ctx.account_id.replace('CRED-', ''))) ? Math.abs(hashString(ctx.account_id)) : Number(ctx.account_id.replace('CRED-', ''));
-          const createdAtStr = ctx.created_at ? new Date(ctx.created_at).toISOString().slice(0, 19).replace('T', ' ') : new Date().toISOString().slice(0, 19).replace('T', ' ');
+          const createdAtStr = toSriLankaDbString(ctx.created_at);
           const refId = ctx.reference_id ? Number(ctx.reference_id.replace(/[^0-9]/g, '')) || null : null;
           
           const exists = findTx.get(ctx.id, acctId, ctx.type, Number(ctx.amount || 0), createdAtStr);
@@ -4059,6 +4071,7 @@ export async function getBackofficeOverview(db: Database.Database) {
         shifts.push(...recoveredShifts);
         shifts.sort((a: any, b: any) => String(b.opened_at || '').localeCompare(String(a.opened_at || '')));
       }
+      const todaySLDate = getSriLankaNowString().slice(0, 10);
       const [todaySales]: any = await pool.query(`
         SELECT 
           branch_id,
@@ -4067,9 +4080,9 @@ export async function getBackofficeOverview(db: Database.Database) {
           COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' AND COALESCE(card_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total WHEN cash_paid != 0 THEN CASE WHEN (COALESCE(cash_paid, 0) + COALESCE(card_paid, 0) + COALESCE(other_paid, 0)) > (total + 0.01) THEN (cash_paid - COALESCE(change_returned, 0)) ELSE cash_paid END ELSE 0 END), 0) as total_cash,
           COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' AND COALESCE(cash_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total ELSE COALESCE(card_paid, 0) END), 0) as total_card
         FROM novafreshmart_sales
-        WHERE DATE(created_at) = CURDATE()
+        WHERE DATE(created_at) = ?
         GROUP BY branch_id
-      `);
+      `, [todaySLDate]);
       let terminalSales: any[] = [];
       try {
         const [tSales]: any = await pool.query(`
@@ -4081,9 +4094,9 @@ export async function getBackofficeOverview(db: Database.Database) {
             COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CASH' AND COALESCE(card_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total WHEN cash_paid != 0 THEN CASE WHEN (COALESCE(cash_paid, 0) + COALESCE(card_paid, 0) + COALESCE(other_paid, 0)) > (total + 0.01) THEN (cash_paid - COALESCE(change_returned, 0)) ELSE cash_paid END ELSE 0 END), 0) as total_cash,
             COALESCE(SUM(CASE WHEN UPPER(payment_method) = 'CARD' AND COALESCE(cash_paid, 0) = 0 AND COALESCE(other_paid, 0) = 0 THEN total ELSE COALESCE(card_paid, 0) END), 0) as total_card
           FROM novafreshmart_sales
-          WHERE DATE(created_at) = CURDATE()
+          WHERE DATE(created_at) = ?
           GROUP BY branch_id, terminal_id
-        `);
+        `, [todaySLDate]);
         terminalSales = tSales || [];
       } catch (_) {}
       const [recentLogs]: any = await pool.query(`
