@@ -14,6 +14,8 @@ export default function RestockModal({ supplier, products, onClose, onComplete, 
   const [wholesalePrice, setWholesalePrice] = useState<string | number>('')
   const [expiryDate, setExpiryDate] = useState('')
   const [batchNo, setBatchNo] = useState('')
+  const [isProcessing, setIsProcessing] = useState(false)
+  const lastPopulatedProductRef = React.useRef<string | number>('')
 
   useEffect(() => {
     Promise.all([
@@ -60,8 +62,14 @@ export default function RestockModal({ supplier, products, onClose, onComplete, 
   }, [products]);
 
   useEffect(() => {
+    if (!selectedProduct) {
+      lastPopulatedProductRef.current = ''
+      return
+    }
+    if (lastPopulatedProductRef.current === selectedProduct) return
     const prod = flattenedProducts.find((p: any) => p.id === selectedProduct)
     if (prod) {
+      lastPopulatedProductRef.current = selectedProduct
       setUnitCost(prod.cost_price || 0)
       setSalePrice(prod.price || 0)
       setWholesalePrice((prod.wholesale_price && Number(prod.wholesale_price) !== Number(prod.price)) ? prod.wholesale_price : 0)
@@ -86,6 +94,7 @@ export default function RestockModal({ supplier, products, onClose, onComplete, 
     const prod = flattenedProducts.find((p: any) => p.id === selectedProduct)
     if (!prod) return
     setItems([...items, buildItemRow(prod)])
+    lastPopulatedProductRef.current = ''
     setSelectedProduct('')
     setQty(1)
     setFreeQty(0)
@@ -97,6 +106,7 @@ export default function RestockModal({ supplier, products, onClose, onComplete, 
   }
 
   const handleProcess = async () => {
+    if (isProcessing) return
     let finalItems = [...items]
     // If user filled in the product fields but didn't click "Add to GRN", auto-include it!
     if (finalItems.length === 0 && selectedProduct) {
@@ -108,6 +118,7 @@ export default function RestockModal({ supplier, products, onClose, onComplete, 
 
     if (finalItems.length === 0) return alert('Please select a product and enter quantity to restock.')
     const totalCost = finalItems.reduce((sum, item) => sum + (item.qtyReceived * item.unitCost), 0)
+    setIsProcessing(true)
     try {
       // @ts-ignore
       await window.db.invoke('process-grn', {
@@ -124,6 +135,8 @@ export default function RestockModal({ supplier, products, onClose, onComplete, 
     } catch (e: any) {
       console.error(e)
       alert('Failed to process GRN: ' + e.message)
+    } finally {
+      setIsProcessing(false)
     }
   }
 
@@ -173,23 +186,23 @@ export default function RestockModal({ supplier, products, onClose, onComplete, 
             </div>
             <div className="col-span-3 md:col-span-1">
               <label className="text-xs font-semibold text-gray-500 mb-1 block">Qty</label>
-              <input type="number" min="1" className="w-full border border-gray-200 rounded-lg px-3 py-2 outline-none text-sm" value={qty} onChange={e => setQty(e.target.value)} required />
+              <input type="number" step="any" min="0.001" className="w-full border border-gray-200 rounded-lg px-3 py-2 outline-none text-sm" value={qty} onChange={e => setQty(e.target.value)} required />
             </div>
             <div className="col-span-3 md:col-span-1">
               <label className="text-xs font-semibold text-gray-500 mb-1 block">Free Qty</label>
-              <input type="number" min="0" className="w-full border border-gray-200 rounded-lg px-3 py-2 outline-none text-sm" value={freeQty} onChange={e => setFreeQty(e.target.value)} />
+              <input type="number" step="any" min="0" className="w-full border border-gray-200 rounded-lg px-3 py-2 outline-none text-sm" value={freeQty} onChange={e => setFreeQty(e.target.value)} />
             </div>
             <div className="col-span-2 md:col-span-1">
               <label className="text-xs font-semibold text-gray-500 mb-1 block">Cost (Rs)</label>
-              <input type="number" step="0.01" className="w-full border border-gray-200 rounded-lg px-3 py-2 outline-none text-sm" value={unitCost} onChange={e => setUnitCost(e.target.value)} required />
+              <input type="number" step="any" className="w-full border border-gray-200 rounded-lg px-3 py-2 outline-none text-sm" value={unitCost} onChange={e => setUnitCost(e.target.value)} required />
             </div>
             <div className="col-span-2 md:col-span-1">
               <label className="text-xs font-semibold text-emerald-700 mb-1 block">Retail (Rs)</label>
-              <input type="number" step="0.01" className="w-full border border-emerald-300 rounded-lg px-3 py-2 outline-none text-sm bg-emerald-50/40 text-emerald-800 font-bold" value={salePrice} onChange={e => setSalePrice(e.target.value)} required />
+              <input type="number" step="any" className="w-full border border-emerald-300 rounded-lg px-3 py-2 outline-none text-sm bg-emerald-50/40 text-emerald-800 font-bold" value={salePrice} onChange={e => setSalePrice(e.target.value)} required />
             </div>
             <div className="col-span-2 md:col-span-1">
               <label className="text-xs font-semibold text-amber-600 mb-1 block">Wholesale (Rs)</label>
-              <input type="number" step="0.01" className="w-full border border-amber-300 rounded-lg px-3 py-2 outline-none text-sm bg-amber-50/40 text-amber-800 font-bold" value={wholesalePrice} onChange={e => setWholesalePrice(e.target.value)} required />
+              <input type="number" step="any" className="w-full border border-amber-300 rounded-lg px-3 py-2 outline-none text-sm bg-amber-50/40 text-amber-800 font-bold" value={wholesalePrice} onChange={e => setWholesalePrice(e.target.value)} required />
             </div>
             <div className="col-span-3 md:col-span-1">
               <label className="text-xs font-semibold text-gray-600 mb-1 block">Expiry Date</label>
@@ -249,8 +262,10 @@ export default function RestockModal({ supplier, products, onClose, onComplete, 
         </div>
         
         <div className="p-6 border-t border-gray-100 flex justify-end space-x-3 bg-gray-50">
-          <button onClick={onClose} className="px-6 py-2 rounded-full font-bold text-gray-500 hover:bg-gray-200 transition-colors">Cancel</button>
-          <button onClick={handleProcess} className="bg-brand-primary text-white px-8 py-2 rounded-full font-bold hover:bg-brand-secondary transition-colors shadow-lg">Confirm & Restock</button>
+          <button onClick={onClose} disabled={isProcessing} className="px-6 py-2 rounded-full font-bold text-gray-500 hover:bg-gray-200 transition-colors disabled:opacity-50">Cancel</button>
+          <button onClick={handleProcess} disabled={isProcessing} className="bg-brand-primary text-white px-8 py-2 rounded-full font-bold hover:bg-brand-secondary transition-colors shadow-lg disabled:opacity-60">
+            {isProcessing ? 'Processing...' : 'Confirm & Restock'}
+          </button>
         </div>
       </div>
     </div>

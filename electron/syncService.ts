@@ -3360,7 +3360,8 @@ export async function pullLatestData(db: Database.Database) {
     const [remoteBatches]: any = await pool.query('SELECT * FROM novafreshmart_product_batches ORDER BY updated_at DESC LIMIT 1000');
     if (Array.isArray(remoteBatches) && remoteBatches.length > 0) {
       const findProd = db.prepare('SELECT id FROM products WHERE id = ? OR remote_id = ? LIMIT 1');
-      const findBatch = db.prepare('SELECT id, synced FROM product_batches WHERE remote_id = ? OR (product_id = ? AND batch_no = ?) LIMIT 1');
+      const findBatchByRemoteId = db.prepare('SELECT id, synced FROM product_batches WHERE remote_id = ? LIMIT 1');
+      const findBatchByCode = db.prepare("SELECT id, synced FROM product_batches WHERE product_id = ? AND batch_no = ? AND batch_no != 'OLD-STOCK' LIMIT 1");
       const insBatch = db.prepare(`
         INSERT INTO product_batches (product_id, variant_id, batch_no, mfg_date, expiry_date, stock, cost_price, price, wholesale_price, supplier_id, grn_id, created_at, synced, remote_id)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
@@ -3382,7 +3383,9 @@ export async function pullLatestData(db: Database.Database) {
           const grnId = rb.grn_id ? (Number(String(rb.grn_id).replace(/^GRN-/, '')) || null) : null;
           const expStr = rb.expiry_date ? String(rb.expiry_date) : '';
           const createdAtStr = rb.created_at ? String(rb.created_at).replace('T', ' ').slice(0, 19) : getSriLankaNowString();
-          const existing: any = findBatch.get(rb.id, prodRow.id, rb.batch_no || 'BATCH');
+          const batchCodeStr = rb.batch_no || 'BATCH';
+          const existing: any = findBatchByRemoteId.get(rb.id)
+            || (batchCodeStr !== 'OLD-STOCK' ? findBatchByCode.get(prodRow.id, batchCodeStr) : null);
 
           if (existing) {
             if (existing.synced !== 0) {

@@ -6746,7 +6746,7 @@ ipcMain.handle('process-grn', async (_, { poId, supplierId, totalCost, items, in
   // Real-time direct push to online MariaDB
   const grnRemoteId = `GRN-${grnId}`;
   try {
-    const isOnline = await checkRemoteConnection(2500);
+    const isOnline = await checkRemoteConnection(5000);
     if (isOnline && grnId) {
       const pool = getRemotePool();
       // 1. Push GRN header directly to MariaDB
@@ -6991,7 +6991,7 @@ ipcMain.handle('approve-grn', async (_, { grnId, approvedBy }: any = {}) => {
 
     // Real-time direct push to online MariaDB
     try {
-      const isOnline = await checkRemoteConnection(2500);
+      const isOnline = await checkRemoteConnection(5000);
       if (isOnline) {
         const pool = getRemotePool();
         const grnRow: any = db.prepare('SELECT * FROM grn WHERE id = ?').get(grnId);
