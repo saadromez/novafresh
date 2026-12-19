@@ -3928,164 +3928,174 @@ ipcMain.handle('checkout', async (_, {
   
   transaction(items)
 
-  // Real-time direct push to MariaDB when online
-  try {
-    const isOnline = await checkRemoteConnection(2000);
-    if (isOnline && invoiceId) {
-      const pool = getRemotePool();
-      const remoteSaleId = `INV-${branchId}-${terminalId}-${invoiceId}`;
-      const invoiceNumber = `INV-${invoiceId}`;
-
-      // 1. Insert into novafreshmart_sales
-      await pool.query(`
-        INSERT INTO novafreshmart_sales (
-          id, branch_id, terminal_id, shift_id, invoice_no, cashier, order_type, table_no,
-          customer_name, customer_phone, pricing_type, subtotal, discount, tax, total,
-          payment_method, cash_paid, card_paid, other_paid, balance_due, change_returned,
-          status, created_at, items_json, sale_type, parent_invoice_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?)
-        ON DUPLICATE KEY UPDATE
-          total = VALUES(total),
-          payment_method = VALUES(payment_method),
-          cash_paid = VALUES(cash_paid),
-          card_paid = VALUES(card_paid),
-          other_paid = VALUES(other_paid),
-          status = 'completed'
-      `, [
-        remoteSaleId, branchId, terminalId, resolvedSessionId ? String(resolvedSessionId) : null,
-        invoiceNumber, cashier, orderType, tableNo,
-        customerName || null, customerPhone || null, pricingType,
-        finalSubtotal, totalDiscount, finalTotal,
-        method, cPaid, cdPaid, oPaid,
-        Number(balanceDue || 0), Number(changeReturned || 0),
-        nowStr, JSON.stringify(cartItems),
-        saleType || 'SALE', parentInvoiceId ? String(parentInvoiceId) : null
-      ]);
-
-      if (resolvedSessionId) {
-        try {
-          const stubShiftId = `SH-${branchId}-${terminalId}-${resolvedSessionId}`;
-          await pool.query(`
-            INSERT IGNORE INTO novafreshmart_terminal_shifts (
-              id, branch_id, terminal_id, username, opened_at, status
-            ) VALUES (?, ?, ?, ?, ?, 'open')
-          `, [stubShiftId, branchId, terminalId, cashier || 'Cashier', nowStr]);
-        } catch (_) {}
-      }
-
-      // 2. Insert items into novafreshmart_sale_items, update remote products stock, and insert ledger rows
-      for (const item of cartItems) {
-        if (!item.id || item.id <= 0) continue;
-        const rawQty = Number(item.quantity || 1);
-        const isReturn = rawQty < 0;
-        const isDamaged = Boolean(item.is_damaged || item.return_condition === 'damage');
-        const isExchange = String(saleType).toUpperCase() === 'EXCHANGE';
-
-        await pool.query(`
-          INSERT INTO novafreshmart_sale_items (
-            sale_id, product_id, name, price, quantity, discount, subtotal, unit
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        `, [
-          remoteSaleId,
-          String(item.id),
-          item.name || 'Item',
-          Number(item.price || 0),
-          rawQty,
-          Number(item.discount || 0),
-          Number((item.price || 0) * rawQty),
-          item.unit || 'pcs'
-        ]).catch(() => {});
-
-        // Stock delta on remote MariaDB products:
-        // - Sale (rawQty > 0): stock decreases by rawQty
-        // - Return (rawQty < 0 && !isDamaged): stock increases by Math.abs(rawQty)
-        // - Damaged return (rawQty < 0 && isDamaged): stock delta is 0 (not restored)
-        let stockDelta = 0;
-        if (rawQty > 0) {
-          stockDelta = rawQty;
-        } else if (!isDamaged) {
-          stockDelta = rawQty; // subtracting negative adds stock
-        }
-
-        if (stockDelta !== 0) {
-          await pool.query(`
-            UPDATE novafreshmart_products
-            SET stock = GREATEST(0, stock - ?), updated_at = NOW()
-            WHERE id = ? OR (barcode = ? AND barcode IS NOT NULL AND barcode != '')
-          `, [stockDelta, String(item.id), String(item.barcode || '')]).catch(() => {});
-        }
-
-        // Ledger row on novafreshmart_inventory_ledger
-        const localProd: any = db.prepare('SELECT stock, cost_price FROM products WHERE id = ?').get(item.id);
-        const currentBalance = localProd ? Number(localProd.stock || 0) : 0;
-        const unitCost = localProd ? Number(localProd.cost_price || 0) : 0;
-
-        let ledgerType = 'SALE';
-        let ledgerChange = -rawQty;
-        let ledgerNotes = `Invoice #${invoiceId}`;
-
-        if (isReturn) {
-          if (isDamaged) {
-            ledgerType = 'DAMAGE';
-            ledgerChange = 0;
-            ledgerNotes = `Invoice #${invoiceId} (Damaged Return - Not Restocked)`;
-          } else {
-            ledgerType = isExchange ? 'EXCHANGE' : 'REFUND';
-            ledgerChange = Math.abs(rawQty);
-            ledgerNotes = `Invoice #${invoiceId} (${ledgerType} Restocked to Inventory)`;
-          }
-        } else if (isExchange) {
-          ledgerNotes = `Invoice #${invoiceId} (Exchange Purchase)`;
-        }
-
-        await pool.query(`
-          INSERT INTO novafreshmart_inventory_ledger 
-            (product_id, transaction_type, reference_id, qty_change, balance_after, unit_cost, notes, created_by, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `, [
-          String(item.id),
-          ledgerType,
-          remoteSaleId,
-          ledgerChange,
-          currentBalance,
-          unitCost,
-          ledgerNotes,
-          cashier,
-          nowStr
-        ]).catch(() => {});
-        try {
-          db.prepare('UPDATE inventory_ledger SET synced = 1 WHERE reference_id = ? AND product_id = ?').run(invoiceId, item.id);
-        } catch (_) {}
-      }
-
-      // 3. Push modified batch stocks and updated earliest expiry date
-      for (const bid of Array.from(new Set(modifiedBatchIds))) {
-        await pushBatchRowToRemote(bid);
-      }
-      for (const item of cartItems) {
-        if (!item.id || item.id <= 0) continue;
-        const earliestExp = getEarliestActiveBatchExpiry(item.id);
-        if (earliestExp) {
-          await pool.query('UPDATE novafreshmart_products SET expiry_date = ? WHERE id = ?', [earliestExp, String(item.id)]).catch(() => {});
-        }
-      }
-
-      // 4. Mark local invoice as synced
-      db.prepare('UPDATE invoices SET synced = 1, remote_id = ?, invoice_no = ? WHERE id = ?').run(remoteSaleId, invoiceNumber, invoiceId);
-
-      // 5. Bump catalog_last_updated so all other devices immediately pull live stock
-      await pool.query("INSERT INTO novafreshmart_settings (key_name, value_text, updated_at) VALUES ('catalog_last_updated', NOW(), NOW()) ON DUPLICATE KEY UPDATE value_text = NOW(), updated_at = NOW()").catch(() => {});
-    }
-  } catch (e: any) {
-    console.warn('[checkout] Remote realtime push error (queued for sync):', e.message);
-  }
-
+  // Broadcast local stock/session update immediately so POS UI, drawer, and receipt print in <50ms
   broadcastCatalogUpdated();
 
-  // Asynchronously trigger sync in background for any other pending queues
-  setTimeout(() => {
-    runFullSync(db).catch(err => console.warn('Background sync on sale failed:', err.message));
-  }, 100);
+  // Push to MariaDB asynchronously in background (batched & parallelized) so large 50+ item bills never block checkout/printing
+  const cartItemsCopy = cartItems.map((it: any) => ({ ...it }));
+  const uniqueBatchIds = Array.from(new Set(modifiedBatchIds));
+  void (async () => {
+    try {
+      const isOnline = await checkRemoteConnection(3000);
+      if (isOnline && invoiceId) {
+        const pool = getRemotePool();
+        const remoteSaleId = `INV-${branchId}-${terminalId}-${invoiceId}`;
+        const invoiceNumber = `INV-${invoiceId}`;
+
+        // 1. Insert into novafreshmart_sales
+        await pool.query(`
+          INSERT INTO novafreshmart_sales (
+            id, branch_id, terminal_id, shift_id, invoice_no, cashier, order_type, table_no,
+            customer_name, customer_phone, pricing_type, subtotal, discount, tax, total,
+            payment_method, cash_paid, card_paid, other_paid, balance_due, change_returned,
+            status, created_at, items_json, sale_type, parent_invoice_id
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?)
+          ON DUPLICATE KEY UPDATE
+            total = VALUES(total),
+            payment_method = VALUES(payment_method),
+            cash_paid = VALUES(cash_paid),
+            card_paid = VALUES(card_paid),
+            other_paid = VALUES(other_paid),
+            status = 'completed'
+        `, [
+          remoteSaleId, branchId, terminalId, resolvedSessionId ? String(resolvedSessionId) : null,
+          invoiceNumber, cashier, orderType, tableNo,
+          customerName || null, customerPhone || null, pricingType,
+          finalSubtotal, totalDiscount, finalTotal,
+          method, cPaid, cdPaid, oPaid,
+          Number(balanceDue || 0), Number(changeReturned || 0),
+          nowStr, JSON.stringify(cartItemsCopy),
+          saleType || 'SALE', parentInvoiceId ? String(parentInvoiceId) : null
+        ]);
+
+        if (resolvedSessionId) {
+          try {
+            const stubShiftId = `SH-${branchId}-${terminalId}-${resolvedSessionId}`;
+            await pool.query(`
+              INSERT IGNORE INTO novafreshmart_terminal_shifts (
+                id, branch_id, terminal_id, username, opened_at, status
+              ) VALUES (?, ?, ?, ?, ?, 'open')
+            `, [stubShiftId, branchId, terminalId, cashier || 'Cashier', nowStr]);
+          } catch (_) {}
+        }
+
+        // 2. Prepare batched sale_items, ledger rows, and stock updates
+        const saleItemRows: any[][] = [];
+        const ledgerRows: any[][] = [];
+        const catalogItems = cartItemsCopy.filter((item: any) => item.id && item.id > 0);
+        const isExchange = String(saleType).toUpperCase() === 'EXCHANGE';
+
+        for (const item of catalogItems) {
+          const rawQty = Number(item.quantity || 1);
+          const isReturn = rawQty < 0;
+          const isDamaged = Boolean(item.is_damaged || item.return_condition === 'damage');
+
+          saleItemRows.push([
+            remoteSaleId,
+            String(item.id),
+            item.name || 'Item',
+            Number(item.price || 0),
+            rawQty,
+            Number(item.discount || 0),
+            Number((item.price || 0) * rawQty),
+            item.unit || 'pcs'
+          ]);
+
+          const localProd: any = db.prepare('SELECT stock, cost_price FROM products WHERE id = ?').get(item.id);
+          const currentBalance = localProd ? Number(localProd.stock || 0) : 0;
+          const unitCost = localProd ? Number(localProd.cost_price || 0) : 0;
+
+          let ledgerType = 'SALE';
+          let ledgerChange = -rawQty;
+          let ledgerNotes = `Invoice #${invoiceId}`;
+
+          if (isReturn) {
+            if (isDamaged) {
+              ledgerType = 'DAMAGE';
+              ledgerChange = 0;
+              ledgerNotes = `Invoice #${invoiceId} (Damaged Return - Not Restocked)`;
+            } else {
+              ledgerType = isExchange ? 'EXCHANGE' : 'REFUND';
+              ledgerChange = Math.abs(rawQty);
+              ledgerNotes = `Invoice #${invoiceId} (${ledgerType} Restocked to Inventory)`;
+            }
+          } else if (isExchange) {
+            ledgerNotes = `Invoice #${invoiceId} (Exchange Purchase)`;
+          }
+
+          ledgerRows.push([
+            String(item.id),
+            ledgerType,
+            remoteSaleId,
+            ledgerChange,
+            currentBalance,
+            unitCost,
+            ledgerNotes,
+            cashier,
+            nowStr
+          ]);
+        }
+
+        // Bulk-insert sale_items & ledger in chunks of 50
+        for (let i = 0; i < saleItemRows.length; i += 50) {
+          const chunk = saleItemRows.slice(i, i + 50);
+          await pool.query(
+            'INSERT INTO novafreshmart_sale_items (sale_id, product_id, name, price, quantity, discount, subtotal, unit) VALUES ?',
+            [chunk]
+          ).catch(() => {});
+        }
+        for (let i = 0; i < ledgerRows.length; i += 50) {
+          const chunk = ledgerRows.slice(i, i + 50);
+          await pool.query(
+            'INSERT INTO novafreshmart_inventory_ledger (product_id, transaction_type, reference_id, qty_change, balance_after, unit_cost, notes, created_by, created_at) VALUES ?',
+            [chunk]
+          ).catch(() => {});
+        }
+
+        // Update remote product stock & expiry concurrently in chunks of 10
+        for (let i = 0; i < catalogItems.length; i += 10) {
+          const chunk = catalogItems.slice(i, i + 10);
+          await Promise.all(chunk.map(async (item: any) => {
+            const rawQty = Number(item.quantity || 1);
+            const isDamaged = Boolean(item.is_damaged || item.return_condition === 'damage');
+            const stockDelta = (rawQty > 0 || !isDamaged) ? rawQty : 0;
+            const earliestExp = getEarliestActiveBatchExpiry(item.id);
+
+            if (stockDelta !== 0) {
+              await pool.query(`
+                UPDATE novafreshmart_products
+                SET stock = GREATEST(0, stock - ?), expiry_date = COALESCE(?, expiry_date), updated_at = NOW()
+                WHERE id = ? OR (barcode = ? AND barcode IS NOT NULL AND barcode != '')
+              `, [stockDelta, earliestExp, String(item.id), String(item.barcode || '')]).catch(() => {});
+            } else if (earliestExp) {
+              await pool.query('UPDATE novafreshmart_products SET expiry_date = ? WHERE id = ?', [earliestExp, String(item.id)]).catch(() => {});
+            }
+            try {
+              db.prepare('UPDATE inventory_ledger SET synced = 1 WHERE reference_id = ? AND product_id = ?').run(invoiceId, item.id);
+            } catch (_) {}
+          }));
+        }
+
+        // 3. Push modified batch stocks concurrently in chunks of 10
+        for (let i = 0; i < uniqueBatchIds.length; i += 10) {
+          const chunk = uniqueBatchIds.slice(i, i + 10);
+          await Promise.all(chunk.map((bid) => pushBatchRowToRemote(bid)));
+        }
+
+        // 4. Mark local invoice as synced
+        db.prepare('UPDATE invoices SET synced = 1, remote_id = ?, invoice_no = ? WHERE id = ?').run(remoteSaleId, invoiceNumber, invoiceId);
+
+        // 5. Bump catalog_last_updated so all other devices immediately pull live stock
+        await pool.query("INSERT INTO novafreshmart_settings (key_name, value_text, updated_at) VALUES ('catalog_last_updated', NOW(), NOW()) ON DUPLICATE KEY UPDATE value_text = NOW(), updated_at = NOW()").catch(() => {});
+      }
+    } catch (e: any) {
+      console.warn('[checkout] Remote realtime push error (queued for sync):', e.message);
+    } finally {
+      setTimeout(() => {
+        runFullSync(db).catch(err => console.warn('Background sync on sale failed:', err.message));
+      }, 150);
+    }
+  })();
 
   return invoiceId
 })
