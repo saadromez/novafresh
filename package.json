@@ -1,7 +1,7 @@
 {
   "name": "novafreshmart-pos",
   "private": true,
-  "version": "0.2.31",
+  "version": "0.2.32",
   "main": "dist-electron/main.js",
   "scripts": {
     "dev": "vite",
@@ -38,11 +38,12 @@
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": false,
+      "createDesktopShortcut": "always",
       "createStartMenuShortcut": true,
       "perMachine": true,
       "shortcutName": "Nova FreshMart",
-      "menuCategory": "Nova FreshMart"
+      "menuCategory": "Nova FreshMart",
+      "include": "build/installer.nsh"
     },
     "files": [
       "dist/**/*",
