@@ -2739,6 +2739,24 @@ ipcMain.handle('get-products', async () => {
   })
 
 
+  const ensureHeldBillLogTable = () => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS held_bill_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        bill_reference TEXT,
+        action TEXT NOT NULL,
+        cashier TEXT,
+        customer_name TEXT,
+        item_count INTEGER DEFAULT 0,
+        total REAL DEFAULT 0,
+        branch_id TEXT DEFAULT 'BR-MAIN',
+        terminal_id TEXT DEFAULT 'TERM-01',
+        items_json TEXT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+  };
+
   ipcMain.handle('hold-bill', (_, data) => {
     try {
       db.exec(`
@@ -2755,6 +2773,7 @@ ipcMain.handle('get-products', async () => {
           bill_reference TEXT,
           order_type TEXT DEFAULT 'retail',
           table_no TEXT,
+          held_by TEXT,
           created_at DATETIME DEFAULT CURRENT_TIMESTAMP
         );
       `);
@@ -2768,36 +2787,55 @@ ipcMain.handle('get-products', async () => {
       try { db.exec('ALTER TABLE held_bills ADD COLUMN terminal_id TEXT DEFAULT "TERM-01";'); } catch (_) {}
       try { db.exec('ALTER TABLE held_bills ADD COLUMN order_type TEXT DEFAULT "retail";'); } catch (_) {}
       try { db.exec('ALTER TABLE held_bills ADD COLUMN bill_reference TEXT;'); } catch (_) {}
+      try { db.exec('ALTER TABLE held_bills ADD COLUMN held_by TEXT;'); } catch (_) {}
+      ensureHeldBillLogTable();
 
       const config = getTerminalConfig(db);
       const items = data.items || [];
       const itemsJson = JSON.stringify(items);
       const customerId = data.customerId || null;
       const customerName = data.customerName || 'Walk-in';
+      const cashierName = String(data.cashier || data.heldBy || 'Cashier').trim() || 'Cashier';
       const total = items.reduce((sum: number, it: any) => sum + (Number(it.price || 0) * Number(it.quantity || 1)), 0);
       const customerData = JSON.stringify({ id: customerId, name: customerName });
       const billRef = `HOLD-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+      const branchId = config.current_branch_id || 'BR-MAIN';
+      const terminalId = config.current_terminal_id || 'TERM-01';
+      const nowSL = getSriLankaNowString();
 
       // Check if id column is INTEGER or TEXT
       const tableCols: any[] = db.prepare("PRAGMA table_info(held_bills)").all();
       const idCol = tableCols.find((c: any) => c.name === 'id');
       const isIntegerPk = idCol && idCol.type && idCol.type.toUpperCase().includes('INT');
 
+      let res;
       if (isIntegerPk) {
         const stmt = db.prepare(`
           INSERT INTO held_bills (
-            cart_data, customer_id, customer_name, items_json, total, customer_data, branch_id, terminal_id, bill_reference, order_type
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            cart_data, customer_id, customer_name, items_json, total, customer_data, branch_id, terminal_id, bill_reference, order_type, held_by, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
-        return stmt.run(itemsJson, customerId, customerName, itemsJson, total, customerData, config.current_branch_id || 'BR-MAIN', config.current_terminal_id || 'TERM-01', billRef, data.orderType || 'retail');
+        res = stmt.run(itemsJson, customerId, customerName, itemsJson, total, customerData, branchId, terminalId, billRef, data.orderType || 'retail', cashierName, nowSL);
       } else {
         const stmt = db.prepare(`
           INSERT INTO held_bills (
-            id, cart_data, customer_id, customer_name, items_json, total, customer_data, branch_id, terminal_id, bill_reference, order_type
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            id, cart_data, customer_id, customer_name, items_json, total, customer_data, branch_id, terminal_id, bill_reference, order_type, held_by, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
-        return stmt.run(billRef, itemsJson, customerId, customerName, itemsJson, total, customerData, config.current_branch_id || 'BR-MAIN', config.current_terminal_id || 'TERM-01', billRef, data.orderType || 'retail');
+        res = stmt.run(billRef, itemsJson, customerId, customerName, itemsJson, total, customerData, branchId, terminalId, billRef, data.orderType || 'retail', cashierName, nowSL);
       }
+
+      try {
+        db.prepare(`
+          INSERT INTO held_bill_logs (
+            bill_reference, action, cashier, customer_name, item_count, total, branch_id, terminal_id, items_json, created_at
+          ) VALUES (?, 'HOLD', ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(billRef, cashierName, customerName, items.length, total, branchId, terminalId, itemsJson, nowSL);
+      } catch (logErr) {
+        console.warn('[hold-bill] log insert warning:', logErr);
+      }
+
+      return res;
     } catch (err: any) {
       console.error('[hold-bill error]:', err);
       throw err;
@@ -2826,6 +2864,7 @@ ipcMain.handle('get-products', async () => {
           cart_data: JSON.stringify(items),
           items_json: JSON.stringify(items),
           customer_name: custName || 'Walk-in',
+          held_by: r.held_by || 'Cashier',
           total: Number(r.total || items.reduce((sum: number, it: any) => sum + (Number(it.price || 0) * Number(it.quantity || 1)), 0))
         };
       });
@@ -2835,16 +2874,58 @@ ipcMain.handle('get-products', async () => {
     }
   })
 
-  ipcMain.handle('delete-held-bill', (_, id) => {
+  ipcMain.handle('delete-held-bill', (_, payload) => {
     try {
+      const isObj = payload && typeof payload === 'object';
+      const id = isObj ? payload.id : payload;
+      const action = isObj && payload.action ? String(payload.action).toUpperCase() : 'DELETE';
+      const actorCashier = isObj && payload.cashier ? String(payload.cashier).trim() : 'Cashier';
       if (id === undefined || id === null) return { changes: 0 };
       const num = Number(id);
       const str = String(id);
+
+      let existing: any = null;
+      try {
+        if (!isNaN(num)) {
+          existing = db.prepare('SELECT * FROM held_bills WHERE id = ? OR id = ? OR rowid = ? OR bill_reference = ? LIMIT 1').get(num, str, num, str);
+        } else {
+          existing = db.prepare('SELECT * FROM held_bills WHERE id = ? OR bill_reference = ? LIMIT 1').get(str, str);
+        }
+      } catch (_) {}
+
       let res;
       if (!isNaN(num)) {
         res = db.prepare('DELETE FROM held_bills WHERE id = ? OR id = ? OR rowid = ? OR bill_reference = ?').run(num, str, num, str);
       } else {
         res = db.prepare('DELETE FROM held_bills WHERE id = ? OR bill_reference = ?').run(str, str);
+      }
+
+      if (existing && (res?.changes || 0) > 0) {
+        try {
+          ensureHeldBillLogTable();
+          const raw = existing.cart_data || existing.items_json;
+          let items: any[] = [];
+          try { items = typeof raw === 'string' ? JSON.parse(raw) : (raw || []); } catch (_) {}
+          const billRef = existing.bill_reference || String(existing.id || str);
+          db.prepare(`
+            INSERT INTO held_bill_logs (
+              bill_reference, action, cashier, customer_name, item_count, total, branch_id, terminal_id, items_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            billRef,
+            action === 'RETRIEVE' ? 'RETRIEVE' : 'DELETE',
+            actorCashier || existing.held_by || 'Cashier',
+            existing.customer_name || 'Walk-in',
+            items.length,
+            Number(existing.total || 0),
+            existing.branch_id || 'BR-MAIN',
+            existing.terminal_id || 'TERM-01',
+            JSON.stringify(items),
+            getSriLankaNowString()
+          );
+        } catch (logErr) {
+          console.warn('[delete-held-bill] log insert warning:', logErr);
+        }
       }
       return res;
     } catch (err) {
@@ -2861,6 +2942,58 @@ ipcMain.handle('get-products', async () => {
       return { changes: 0 };
     }
   })
+
+  ipcMain.handle('get-held-bill-logs', () => {
+    try {
+      ensureHeldBillLogTable();
+      try { db.exec('ALTER TABLE held_bills ADD COLUMN held_by TEXT;'); } catch (_) {}
+
+      const nowMs = Date.now();
+      const parseAgeHours = (rawDate: any) => {
+        if (!rawDate) return 0;
+        const s = String(rawDate).trim();
+        let ms = NaN;
+        if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}$/.test(s)) {
+          ms = Date.parse(s.replace(' ', 'T') + '+05:30');
+        } else {
+          ms = Date.parse(s);
+        }
+        if (isNaN(ms)) return 0;
+        return Math.max(0, (nowMs - ms) / (1000 * 60 * 60));
+      };
+
+      const activeRows: any[] = db.prepare('SELECT rowid as fallback_id, * FROM held_bills ORDER BY created_at ASC').all();
+      const activeHeldBills = activeRows.map((r: any) => {
+        let items: any[] = [];
+        try {
+          const raw = r.cart_data || r.items_json;
+          items = typeof raw === 'string' ? JSON.parse(raw) : (raw || []);
+        } catch (_) {}
+        const ageHours = parseAgeHours(r.created_at);
+        return {
+          id: r.bill_reference || r.id || r.fallback_id,
+          bill_reference: r.bill_reference || `HOLD-${r.id || r.fallback_id}`,
+          held_by: r.held_by || 'Unknown Cashier',
+          customer_name: r.customer_name || 'Walk-in',
+          item_count: items.length,
+          total: Number(r.total || items.reduce((sum: number, it: any) => sum + (Number(it.price || 0) * Number(it.quantity || 1)), 0)),
+          branch_id: r.branch_id || 'BR-MAIN',
+          terminal_id: r.terminal_id || 'TERM-01',
+          created_at: r.created_at,
+          age_hours: Number(ageHours.toFixed(1)),
+          is_overdue: ageHours >= 24
+        };
+      });
+
+      const overdueHeldBills = activeHeldBills.filter(b => b.is_overdue);
+      const logs: any[] = db.prepare('SELECT * FROM held_bill_logs ORDER BY id DESC LIMIT 200').all();
+
+      return { activeHeldBills, overdueHeldBills, logs };
+    } catch (err) {
+      console.error('[get-held-bill-logs error]:', err);
+      return { activeHeldBills: [], overdueHeldBills: [], logs: [] };
+    }
+  });
 
 
 
@@ -9365,6 +9498,72 @@ app.whenReady().then(() => {
       }
 
       return { success: false, error: 'Incorrect Admin PIN / Password.' };
+    } catch (err: any) {
+      return { success: false, error: err.message };
+    }
+  });
+
+  ipcMain.handle('verify-void-auth', async (_, { pin, password }: any = {}) => {
+    try {
+      const secret = (pin || password || '').toString().trim();
+      if (!secret) return { success: false, error: 'PIN is required.' };
+      const secretNoSpaces = secret.replace(/\s+/g, '');
+
+      const hasVoidAuth = (u: any) => {
+        if (!u) return false;
+        const role = String(u.role || '').toLowerCase();
+        const uName = String(u.username || '').toLowerCase();
+        if (['admin', 'manager', 'supervisor'].includes(role) || uName === 'admin') return true;
+        let perms: string[] = [];
+        if (Array.isArray(u.permissions)) {
+          perms = u.permissions;
+        } else if (typeof u.permissions === 'string') {
+          try {
+            const parsed = JSON.parse(u.permissions);
+            perms = Array.isArray(parsed) ? parsed : u.permissions.split(',');
+          } catch {
+            perms = u.permissions.split(',');
+          }
+        }
+        const lowerPerms = perms.map(p => String(p || '').trim().toLowerCase());
+        return lowerPerms.some(p => ['void cart', 'void_cart', 'void', 'delete invoice', 'delete_invoice', 'all'].includes(p));
+      };
+
+      // 1. Check all local SQLite users matching this PIN
+      const localMatches: any[] = db.prepare(
+        "SELECT id, username, role, permissions FROM users WHERE pin = ? OR replace(pin, ' ', '') = ?"
+      ).all(secret, secretNoSpaces);
+      const authorizedLocal = localMatches.find(hasVoidAuth);
+      if (authorizedLocal) {
+        return { success: true, user: { id: authorizedLocal.id, username: authorizedLocal.username, role: authorizedLocal.role } };
+      }
+
+      // 2. Fallback to remote cloud employees if online
+      try {
+        const isOnline = await checkRemoteConnection(1500);
+        if (isOnline) {
+          const pool = getRemotePool();
+          const [remoteRows]: any = await pool.query(
+            "SELECT * FROM novafreshmart_employees WHERE (pin = ? OR replace(pin, ' ', '') = ?) AND is_active = 1",
+            [secret, secretNoSpaces]
+          );
+          if (Array.isArray(remoteRows)) {
+            const authorizedRemote = remoteRows.find(hasVoidAuth);
+            if (authorizedRemote) {
+              return { success: true, user: { id: authorizedRemote.id, username: authorizedRemote.username, role: authorizedRemote.role } };
+            }
+            if (remoteRows.length > 0) {
+              return { success: false, error: 'Access Denied: Entered user does not have Void permission (Admin, Manager, Supervisor, or Void Cart permission required).' };
+            }
+          }
+        }
+      } catch (_) {}
+
+      if (localMatches.length > 0) {
+        return { success: false, error: 'Access Denied: Entered user does not have Void permission (Admin, Manager, Supervisor, or Void Cart permission required).' };
+      }
+
+      return { success: false, error: 'Incorrect PIN.' };
     } catch (err: any) {
       return { success: false, error: err.message };
     }

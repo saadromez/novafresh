@@ -293,9 +293,23 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
 
   const isAuthorizedVoidUser = () => {
     const u = activeCashier || currentUser;
+    if (!u) return false;
     const role = String(u?.role || '').toLowerCase();
     const uname = String(u?.username || '').toLowerCase();
-    return role === 'admin' || role === 'manager' || uname === 'admin';
+    if (['admin', 'manager', 'supervisor'].includes(role) || uname === 'admin') return true;
+    let perms: string[] = [];
+    if (Array.isArray(u.permissions)) {
+      perms = u.permissions;
+    } else if (typeof u.permissions === 'string') {
+      try {
+        const parsed = JSON.parse(u.permissions);
+        perms = Array.isArray(parsed) ? parsed : u.permissions.split(',');
+      } catch {
+        perms = u.permissions.split(',');
+      }
+    }
+    const lowerPerms = perms.map((p: any) => String(p || '').trim().toLowerCase());
+    return lowerPerms.some((p: string) => ['void cart', 'void_cart', 'void', 'delete invoice', 'delete_invoice', 'all'].includes(p));
   };
 
   const requestVoidAction = (label: string, action: () => void) => {
@@ -312,14 +326,14 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
     e.preventDefault();
     if (!voidPinModal) return;
     if (!voidPinInput.trim()) {
-      setVoidPinError('Please enter an Admin or Manager PIN.');
+      setVoidPinError('Please enter an Admin, Manager, Supervisor, or authorized user PIN.');
       return;
     }
     setVoidPinChecking(true);
     setVoidPinError('');
     try {
       // @ts-ignore
-      const res = await window.db.invoke('verify-admin-auth', { pin: voidPinInput.trim() });
+      const res = await window.db.invoke('verify-void-auth', { pin: voidPinInput.trim() });
       if (res?.success) {
         const fn = voidPinModal.onApproved;
         setVoidPinModal(null);
@@ -327,7 +341,7 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
         setVoidPinError('');
         fn();
       } else {
-        setVoidPinError(res?.error || 'Invalid Admin / Manager PIN.');
+        setVoidPinError(res?.error || 'Invalid or unauthorized PIN.');
       }
     } catch (err: any) {
       setVoidPinError(err?.message || 'Verification failed.');
@@ -1598,6 +1612,7 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
           items: cart.items,
           customerId: activeCustomer?.id || null,
           customerName: activeCustomer?.name || 'Walk-in',
+          cashier: activeCashier?.username || currentUser?.username || 'Cashier',
           orderType: 'retail',
           tableNo: null,
           withKot
@@ -1655,12 +1670,16 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
         setActiveCustomer(null);
       }
 
-      // 4. Safely delete the held bill from storage
+      // 4. Safely delete the held bill from storage and log RETRIEVE
       // @ts-ignore
       if (window.db?.deleteHeldBill) {
         try {
           // @ts-ignore
-          await window.db.deleteHeldBill(bill.id);
+          await window.db.deleteHeldBill({
+            id: bill.id,
+            action: 'RETRIEVE',
+            cashier: activeCashier?.username || currentUser?.username || 'Cashier'
+          });
           await loadHeldBills();
         } catch (delErr) {
           console.warn('Could not auto-delete held bill after restore:', delErr);
@@ -3284,7 +3303,11 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
                             // @ts-ignore
                             if (window.db?.deleteHeldBill) {
                               // @ts-ignore
-                              await window.db.deleteHeldBill(bill.id);
+                              await window.db.deleteHeldBill({
+                                id: bill.id,
+                                action: 'DELETE',
+                                cashier: activeCashier?.username || currentUser?.username || 'Cashier'
+                              });
                               await loadHeldBills();
                             }
                           }
@@ -4803,11 +4826,11 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
           <div className="bg-white rounded-3xl p-6 sm:p-7 shadow-2xl w-full max-w-sm border border-gray-100">
             <h3 className="text-lg font-black text-brand-dark mb-1">Authorization Required</h3>
             <p className="text-xs text-gray-500 mb-4">
-              Cashiers cannot <strong>{voidPinModal.label.toLowerCase()}</strong> without an Admin or Manager PIN.
+              Cashiers cannot <strong>{voidPinModal.label.toLowerCase()}</strong> without an Admin, Manager, Supervisor, or authorized user PIN.
             </p>
             <form onSubmit={handleConfirmVoidPin} className="space-y-3">
               <div>
-                <label className="block text-xs font-bold text-gray-600 mb-1">Admin / Manager PIN</label>
+                <label className="block text-xs font-bold text-gray-600 mb-1">Authorized User PIN (Admin / Manager / Supervisor)</label>
                 <input
                   type="password"
                   autoFocus

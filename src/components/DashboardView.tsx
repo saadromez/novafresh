@@ -37,6 +37,27 @@ export default function DashboardView({ currentUser }: { currentUser: any }) {
   const [isAuthorizingUpdate, setIsAuthorizingUpdate] = useState<boolean>(false);
   const [showPassword, setShowPassword] = useState<boolean>(false);
   const [isManualSyncing, setIsManualSyncing] = useState<boolean>(false);
+  const [heldBillData, setHeldBillData] = useState<{ activeHeldBills: any[]; overdueHeldBills: any[]; logs: any[] }>({
+    activeHeldBills: [],
+    overdueHeldBills: [],
+    logs: []
+  });
+  const [showHeldBillLogModal, setShowHeldBillLogModal] = useState<boolean>(false);
+  const [heldLogTab, setHeldLogTab] = useState<'active' | 'logs'>('active');
+
+  const loadHeldBillLogs = async () => {
+    try {
+      // @ts-ignore
+      const res = await window.db?.invoke?.('get-held-bill-logs');
+      if (res) {
+        setHeldBillData({
+          activeHeldBills: res.activeHeldBills || [],
+          overdueHeldBills: res.overdueHeldBills || [],
+          logs: res.logs || []
+        });
+      }
+    } catch (_) {}
+  };
 
   const handleForceSyncCatalog = async () => {
     setIsManualSyncing(true);
@@ -59,8 +80,10 @@ export default function DashboardView({ currentUser }: { currentUser: any }) {
 
   useEffect(() => {
     loadDashboardData(false);
+    loadHeldBillLogs();
     const interval = setInterval(() => {
       loadDashboardData(true);
+      loadHeldBillLogs();
     }, 30000);
     return () => clearInterval(interval);
   }, [dateRange, currentUser]);
@@ -856,6 +879,69 @@ export default function DashboardView({ currentUser }: { currentUser: any }) {
         </div>
       )}
 
+      {/* HOLD BILL MONITOR & 24H+ OVERDUE ADMIN ALERT */}
+      {heldBillData.overdueHeldBills.length > 0 ? (
+        <div className="bg-rose-50 border-2 border-rose-300 rounded-3xl p-4 sm:p-5 shadow-sm">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 rounded-2xl bg-rose-600 text-white shrink-0">
+                <AlertTriangle size={20} />
+              </div>
+              <div>
+                <h3 className="text-sm sm:text-base font-black text-rose-900">
+                  {heldBillData.overdueHeldBills.length} Held Bill{heldBillData.overdueHeldBills.length > 1 ? 's' : ''} Exceeded 24 Hours!
+                </h3>
+                <p className="text-xs text-rose-700">
+                  Please review the overdue held bills below (cashier, bill reference, amount, and elapsed time).
+                </p>
+              </div>
+            </div>
+            <button
+              onClick={() => { loadHeldBillLogs(); setHeldLogTab('active'); setShowHeldBillLogModal(true); }}
+              className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shrink-0 cursor-pointer"
+            >
+              View Held Bills & Logs
+            </button>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {heldBillData.overdueHeldBills.slice(0, 6).map((b: any) => (
+              <div key={b.id} className="bg-white border border-rose-200 rounded-2xl p-3 text-xs flex flex-col gap-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-black text-rose-900 truncate">{b.bill_reference}</span>
+                  <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 font-black text-[10px] shrink-0">
+                    {b.age_hours}h old
+                  </span>
+                </div>
+                <div className="text-gray-700">
+                  Cashier: <strong>{b.held_by}</strong> · Customer: <strong>{b.customer_name}</strong>
+                </div>
+                <div className="flex items-center justify-between text-gray-500">
+                  <span>{b.item_count} item(s) · {b.terminal_id}</span>
+                  <span className="font-black text-gray-900">Rs. {Number(b.total || 0).toLocaleString()}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : (
+        <div className="bg-white border border-gray-100 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-sm">
+          <div className="flex items-center gap-2.5 text-xs text-gray-600">
+            <Clock size={16} className="text-emerald-600" />
+            <span>
+              <strong className="text-gray-800">Held Bills Monitor:</strong>{' '}
+              {heldBillData.activeHeldBills.length} active held bill{heldBillData.activeHeldBills.length !== 1 ? 's' : ''} ·{' '}
+              {heldBillData.logs.length} logged event{heldBillData.logs.length !== 1 ? 's' : ''} (24h+ overdue alert active)
+            </span>
+          </div>
+          <button
+            onClick={() => { loadHeldBillLogs(); setHeldLogTab('logs'); setShowHeldBillLogModal(true); }}
+            className="px-3 py-1.5 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-bold cursor-pointer"
+          >
+            View Hold Bill Logs
+          </button>
+        </div>
+      )}
+
       {/* CORE FINANCIAL METRICS (SALES, PROFIT, COGS, ALERTS) */}
       {data.canSeeFinancialSecrets ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
@@ -1647,6 +1733,143 @@ export default function DashboardView({ currentUser }: { currentUser: any }) {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* HELD BILLS & ACTIVITY LOG MODAL */}
+      {showHeldBillLogModal && (
+        <div className="fixed inset-0 bg-black/50 z-[90] flex items-center justify-center p-4 backdrop-blur-sm">
+          <div className="bg-white rounded-3xl max-w-4xl w-full max-h-[85vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="p-5 sm:p-6 border-b border-gray-100 flex items-center justify-between bg-gray-50/70">
+              <div>
+                <h3 className="text-lg font-black text-brand-dark flex items-center gap-2">
+                  <Clock size={20} className="text-brand-primary" />
+                  Held Bills & Activity Log
+                </h3>
+                <p className="text-xs text-gray-500 mt-0.5">
+                  Tracks when cashiers hold, retrieve, or discard bills. Bills held for 24+ hours trigger an Admin alert.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={loadHeldBillLogs}
+                  className="px-3 py-1.5 rounded-xl bg-white border border-gray-200 hover:bg-gray-100 text-xs font-bold text-gray-600 flex items-center gap-1 cursor-pointer"
+                >
+                  <RefreshCw size={13} /> Refresh
+                </button>
+                <button
+                  onClick={() => setShowHeldBillLogModal(false)}
+                  className="p-2 rounded-full hover:bg-gray-200 text-gray-500 cursor-pointer"
+                >
+                  <X size={20} />
+                </button>
+              </div>
+            </div>
+
+            <div className="px-6 pt-3 flex gap-2 border-b border-gray-100 bg-white">
+              <button
+                onClick={() => setHeldLogTab('active')}
+                className={`px-4 py-2 text-xs font-bold rounded-t-xl border-b-2 transition cursor-pointer ${heldLogTab === 'active' ? 'border-brand-primary text-brand-primary bg-emerald-50/50' : 'border-transparent text-gray-500 hover:text-gray-800'}`}
+              >
+                Active Held Bills ({heldBillData.activeHeldBills.length})
+                {heldBillData.overdueHeldBills.length > 0 && (
+                  <span className="ml-1.5 px-1.5 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-black">
+                    {heldBillData.overdueHeldBills.length} overdue
+                  </span>
+                )}
+              </button>
+              <button
+                onClick={() => setHeldLogTab('logs')}
+                className={`px-4 py-2 text-xs font-bold rounded-t-xl border-b-2 transition cursor-pointer ${heldLogTab === 'logs' ? 'border-brand-primary text-brand-primary bg-emerald-50/50' : 'border-transparent text-gray-500 hover:text-gray-800'}`}
+              >
+                Hold / Retrieve Log ({heldBillData.logs.length})
+              </button>
+            </div>
+
+            <div className="p-5 overflow-auto flex-1">
+              {heldLogTab === 'active' ? (
+                heldBillData.activeHeldBills.length === 0 ? (
+                  <p className="text-center py-12 text-sm text-gray-400">No active held bills right now.</p>
+                ) : (
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-gray-50 sticky top-0">
+                      <tr className="text-gray-500 border-b border-gray-100">
+                        <th className="p-3 font-bold">Bill Ref</th>
+                        <th className="p-3 font-bold">Cashier</th>
+                        <th className="p-3 font-bold">Customer</th>
+                        <th className="p-3 font-bold">Terminal</th>
+                        <th className="p-3 font-bold text-right">Items</th>
+                        <th className="p-3 font-bold text-right">Total</th>
+                        <th className="p-3 font-bold">Held At</th>
+                        <th className="p-3 font-bold text-right">Age</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-50">
+                      {heldBillData.activeHeldBills.map((b: any) => (
+                        <tr key={b.id} className={b.is_overdue ? 'bg-rose-50/70' : 'hover:bg-gray-50'}>
+                          <td className="p-3 font-bold text-gray-900">{b.bill_reference}</td>
+                          <td className="p-3 font-semibold text-gray-800">{b.held_by}</td>
+                          <td className="p-3 text-gray-600">{b.customer_name}</td>
+                          <td className="p-3 text-gray-500">{b.terminal_id}</td>
+                          <td className="p-3 text-right text-gray-600">{b.item_count}</td>
+                          <td className="p-3 text-right font-black text-gray-900">Rs. {Number(b.total || 0).toLocaleString()}</td>
+                          <td className="p-3 text-gray-500">{b.created_at}</td>
+                          <td className="p-3 text-right">
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${b.is_overdue ? 'bg-rose-600 text-white' : 'bg-emerald-100 text-emerald-700'}`}>
+                              {b.age_hours}h {b.is_overdue ? 'OVERDUE' : ''}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )
+              ) : heldBillData.logs.length === 0 ? (
+                <p className="text-center py-12 text-sm text-gray-400">No hold / retrieve activity logged yet.</p>
+              ) : (
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-gray-50 sticky top-0">
+                    <tr className="text-gray-500 border-b border-gray-100">
+                      <th className="p-3 font-bold">Time</th>
+                      <th className="p-3 font-bold">Action</th>
+                      <th className="p-3 font-bold">Bill Ref</th>
+                      <th className="p-3 font-bold">Cashier</th>
+                      <th className="p-3 font-bold">Customer</th>
+                      <th className="p-3 font-bold">Terminal</th>
+                      <th className="p-3 font-bold text-right">Items</th>
+                      <th className="p-3 font-bold text-right">Total</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-50">
+                    {heldBillData.logs.map((l: any) => {
+                      const act = String(l.action || '').toUpperCase();
+                      const badgeCls = act === 'HOLD'
+                        ? 'bg-amber-100 text-amber-800'
+                        : act === 'RETRIEVE'
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-rose-100 text-rose-700';
+                      return (
+                        <tr key={l.id} className="hover:bg-gray-50">
+                          <td className="p-3 text-gray-500 whitespace-nowrap">{l.created_at}</td>
+                          <td className="p-3">
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase ${badgeCls}`}>
+                              {act}
+                            </span>
+                          </td>
+                          <td className="p-3 font-bold text-gray-900">{l.bill_reference}</td>
+                          <td className="p-3 font-semibold text-gray-800">{l.cashier || 'Cashier'}</td>
+                          <td className="p-3 text-gray-600">{l.customer_name || 'Walk-in'}</td>
+                          <td className="p-3 text-gray-500">{l.terminal_id || '-'}</td>
+                          <td className="p-3 text-right text-gray-600">{l.item_count || 0}</td>
+                          <td className="p-3 text-right font-black text-gray-900">Rs. {Number(l.total || 0).toLocaleString()}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
           </div>
         </div>
       )}
