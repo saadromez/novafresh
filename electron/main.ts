@@ -1455,6 +1455,45 @@ ipcMain.handle('get-categories', async () => {
 
           try { db.prepare('DELETE FROM inventory_ledger WHERE reference_id = ?').run(invToDelete.id); } catch(e) {}
           try { db.prepare('DELETE FROM custom_bill_items WHERE invoice_id = ?').run(invToDelete.id); } catch(e) {}
+
+          // Reverse any credit charge linked to this deleted invoice
+          try {
+            const invNoLike = invoiceNoToDelete ? `%${invoiceNoToDelete}%` : '';
+            const txRows: any[] = db.prepare(`
+              SELECT id, account_id, amount, type, remote_id
+              FROM credit_transactions
+              WHERE reference_id = ?
+                 OR notes = ?
+                 OR notes = ?
+                 ${invNoLike ? 'OR notes LIKE ?' : ''}
+            `).all(...(invNoLike
+              ? [invToDelete.id, `Credit Sale INV-${invToDelete.id}`, `Credit Sale ${invToDelete.invoice_no}`, invNoLike]
+              : [invToDelete.id, `Credit Sale INV-${invToDelete.id}`, `Credit Sale ${invToDelete.invoice_no}`]
+            ));
+
+            if (txRows.length > 0) {
+              for (const tx of txRows) {
+                const amt = Number(tx.amount || 0);
+                if (String(tx.type || '').toUpperCase() === 'CHARGE' && amt > 0) {
+                  db.prepare('UPDATE credit_accounts SET balance = MAX(0, balance - ?), synced = 0 WHERE id = ?').run(amt, tx.account_id);
+                } else if (String(tx.type || '').toUpperCase() === 'REFUND' && amt > 0) {
+                  db.prepare('UPDATE credit_accounts SET balance = balance + ?, synced = 0 WHERE id = ?').run(amt, tx.account_id);
+                }
+                db.prepare('DELETE FROM credit_transactions WHERE id = ?').run(tx.id);
+              }
+            } else if (String(invToDelete.payment_method || '').toUpperCase() === 'CREDIT' && invToDelete.customer_id) {
+              const acct: any = db.prepare('SELECT id FROM credit_accounts WHERE customer_id = ?').get(invToDelete.customer_id);
+              if (acct) {
+                const amt = Math.abs(Number(invToDelete.total || 0));
+                if (amt > 0) {
+                  db.prepare('UPDATE credit_accounts SET balance = MAX(0, balance - ?), synced = 0 WHERE id = ?').run(amt, acct.id);
+                }
+              }
+            }
+          } catch (credErr: any) {
+            console.warn('[Delete Invoice] Credit reversal warning:', credErr?.message);
+          }
+
           db.prepare('DELETE FROM invoices WHERE id = ?').run(invToDelete.id);
 
           // Adjust local session sales totals
@@ -1482,6 +1521,22 @@ ipcMain.handle('get-categories', async () => {
           if (invoiceNoToDelete && invoiceNoToDelete !== remoteSaleIdToDelete) {
             await pool.query('INSERT INTO novafreshmart_deleted_records (table_name, record_id) VALUES (?, ?)', ['invoices', invoiceNoToDelete]);
           }
+          // Best-effort remote credit reversal
+          try {
+            const [remTxs]: any = await pool.query(
+              'SELECT id, account_id, amount, type FROM novafreshmart_credit_transactions WHERE reference_id = ? OR notes LIKE ? OR notes LIKE ?',
+              [String(invToDelete.id), `%INV-${invToDelete.id}%`, invoiceNoToDelete ? `%${invoiceNoToDelete}%` : `%INV-${invToDelete.id}%`]
+            );
+            if (Array.isArray(remTxs)) {
+              for (const rtx of remTxs) {
+                const amt = Number(rtx.amount || 0);
+                if (String(rtx.type || '').toUpperCase() === 'CHARGE' && amt > 0) {
+                  await pool.query('UPDATE novafreshmart_credit_accounts SET balance = GREATEST(0, balance - ?) WHERE id = ?', [amt, rtx.account_id]).catch(() => {});
+                }
+                await pool.query('DELETE FROM novafreshmart_credit_transactions WHERE id = ?', [rtx.id]).catch(() => {});
+              }
+            }
+          } catch (_) {}
           if (restoreStock && invToDelete.items) {
             try {
               const items = typeof invToDelete.items === 'string' ? JSON.parse(invToDelete.items) : (invToDelete.items || []);
@@ -1512,6 +1567,23 @@ ipcMain.handle('get-categories', async () => {
             await pool.query('DELETE FROM novafreshmart_sale_items WHERE sale_id = ?', [rs.id]);
             await pool.query('DELETE FROM novafreshmart_sales WHERE id = ?', [rs.id]);
             await pool.query('INSERT INTO novafreshmart_deleted_records (table_name, record_id) VALUES (?, ?)', ['invoices', rs.id]);
+
+            // Best-effort remote credit reversal
+            try {
+              const [remTxs]: any = await pool.query(
+                'SELECT id, account_id, amount, type FROM novafreshmart_credit_transactions WHERE reference_id = ? OR notes LIKE ?',
+                [String(rs.id), rs.invoice_no ? `%${rs.invoice_no}%` : `%${rs.id}%`]
+              );
+              if (Array.isArray(remTxs)) {
+                for (const rtx of remTxs) {
+                  const amt = Number(rtx.amount || 0);
+                  if (String(rtx.type || '').toUpperCase() === 'CHARGE' && amt > 0) {
+                    await pool.query('UPDATE novafreshmart_credit_accounts SET balance = GREATEST(0, balance - ?) WHERE id = ?', [amt, rtx.account_id]).catch(() => {});
+                  }
+                  await pool.query('DELETE FROM novafreshmart_credit_transactions WHERE id = ?', [rtx.id]).catch(() => {});
+                }
+              }
+            } catch (_) {}
           }
         } catch (remErr: any) {
           console.warn('[Delete Invoice] Direct remote delete error:', remErr?.message);
@@ -1614,6 +1686,14 @@ ipcMain.handle('get-categories', async () => {
         const subtotal = payload.subtotal !== undefined ? Number(payload.subtotal) : Number(remoteSale.subtotal || total);
         const itemsJson = Array.isArray(payload.items) ? JSON.stringify(payload.items) : (remoteSale.items_json || '[]');
 
+        const upperPmRemote = String(payment_method || '').trim().toUpperCase();
+        const isSplitRemote = upperPmRemote.includes('SPLIT');
+        const nextCashPaid = isSplitRemote ? Number(remoteSale.cash_paid || 0) : (upperPmRemote === 'CASH' ? total : 0);
+        const nextCardPaid = isSplitRemote ? Number(remoteSale.card_paid || 0) : (upperPmRemote === 'CARD' ? total : 0);
+        const nextOtherPaid = isSplitRemote ? Number(remoteSale.other_paid || 0) : (upperPmRemote !== 'CASH' && upperPmRemote !== 'CARD' ? total : 0);
+        const nextChangeReturned = isSplitRemote ? Number(remoteSale.change_returned || 0) : 0;
+        const nextBalanceDue = isSplitRemote ? Number(remoteSale.balance_due || 0) : (upperPmRemote === 'CREDIT' ? total : 0);
+
         await pool.query(`
           UPDATE novafreshmart_sales SET
             items_json = ?,
@@ -1625,13 +1705,16 @@ ipcMain.handle('get-categories', async () => {
             discount = ?,
             subtotal = ?,
             total = ?,
-            cash_paid = CASE WHEN UPPER(?) = 'CASH' THEN ? ELSE cash_paid END,
-            card_paid = CASE WHEN UPPER(?) = 'CARD' THEN ? ELSE card_paid END,
+            cash_paid = ?,
+            card_paid = ?,
+            other_paid = ?,
+            change_returned = ?,
+            balance_due = ?,
             synced_at = CURRENT_TIMESTAMP
           WHERE id = ? OR invoice_no = ?
         `, [
           itemsJson, payment_method, customer_name, customer_phone, cashier, pricing_type, discount, subtotal, total,
-          payment_method, total, payment_method, total,
+          nextCashPaid, nextCardPaid, nextOtherPaid, nextChangeReturned, nextBalanceDue,
           remoteSale.id, remoteSale.invoice_no
         ]);
 
@@ -1761,6 +1844,16 @@ ipcMain.handle('get-categories', async () => {
         }
       }
 
+      const upperPmLocal = String(payment_method || '').trim().toUpperCase();
+      const prevUpperPmLocal = String(inv.payment_method || '').trim().toUpperCase();
+      const isSplitLocal = upperPmLocal.includes('SPLIT');
+      const oldCashPaid = Number(inv.cash_paid || (prevUpperPmLocal === 'CASH' ? Number(inv.total || 0) : 0));
+      const nextCashPaidLocal = isSplitLocal ? Number(inv.cash_paid || 0) : (upperPmLocal === 'CASH' ? total : 0);
+      const nextCardPaidLocal = isSplitLocal ? Number(inv.card_paid || 0) : (upperPmLocal === 'CARD' ? total : 0);
+      const nextOtherPaidLocal = isSplitLocal ? Number(inv.other_paid || 0) : (upperPmLocal !== 'CASH' && upperPmLocal !== 'CARD' ? total : 0);
+      const nextChangeReturnedLocal = isSplitLocal ? Number(inv.change_returned || 0) : 0;
+      const nextBalanceDueLocal = isSplitLocal ? Number(inv.balance_due || 0) : (upperPmLocal === 'CREDIT' ? total : 0);
+
       db.prepare(`
         UPDATE invoices SET
           items = ?,
@@ -1772,24 +1865,54 @@ ipcMain.handle('get-categories', async () => {
           discount = ?,
           subtotal = ?,
           total = ?,
+          cash_paid = ?,
+          card_paid = ?,
+          other_paid = ?,
+          change_returned = ?,
+          balance_due = ?,
           synced = 0
         WHERE id = ?
-      `).run(itemsJson, payment_method, customer_name, customer_phone, cashier, pricing_type, discount, subtotal, total, inv.id);
+      `).run(
+        itemsJson, payment_method, customer_name, customer_phone, cashier, pricing_type, discount, subtotal, total,
+        nextCashPaidLocal, nextCardPaidLocal, nextOtherPaidLocal, nextChangeReturnedLocal, nextBalanceDueLocal,
+        inv.id
+      );
 
-      // Adjust session totals if total changed
+      // If changed FROM Credit to a non-Credit payment method, reverse the credit charge
+      if (prevUpperPmLocal === 'CREDIT' && upperPmLocal !== 'CREDIT') {
+        try {
+          const invNoLike = inv.invoice_no ? `%${inv.invoice_no}%` : '';
+          const txRows: any[] = db.prepare(`
+            SELECT id, account_id, amount, type
+            FROM credit_transactions
+            WHERE reference_id = ?
+               OR notes = ?
+               ${invNoLike ? 'OR notes LIKE ?' : ''}
+          `).all(...(invNoLike ? [inv.id, `Credit Sale INV-${inv.id}`, invNoLike] : [inv.id, `Credit Sale INV-${inv.id}`]));
+          for (const tx of txRows) {
+            const amt = Number(tx.amount || 0);
+            if (String(tx.type || '').toUpperCase() === 'CHARGE' && amt > 0) {
+              db.prepare('UPDATE credit_accounts SET balance = MAX(0, balance - ?), synced = 0 WHERE id = ?').run(amt, tx.account_id);
+            }
+            db.prepare('DELETE FROM credit_transactions WHERE id = ?').run(tx.id);
+          }
+        } catch (credErr: any) {
+          console.warn('[update-invoice] Credit reversal warning:', credErr?.message);
+        }
+      }
+
+      // Adjust session totals if total or cash_paid changed
       const totalDelta = total - Number(inv.total || 0);
-      if (inv.session_id && Math.abs(totalDelta) > 0.001) {
+      const cashDelta = nextCashPaidLocal - oldCashPaid;
+      if (inv.session_id && (Math.abs(totalDelta) > 0.001 || Math.abs(cashDelta) > 0.001)) {
         try {
           db.prepare(`
             UPDATE sessions 
-            SET total_sales = COALESCE(total_sales, 0) + ?,
-                expected_cash = CASE 
-                  WHEN UPPER(payment_method) = 'CASH' THEN COALESCE(expected_cash, opening_cash) + ? 
-                  ELSE expected_cash 
-                END,
+            SET total_sales = MAX(0, COALESCE(total_sales, 0) + ?),
+                expected_cash = MAX(0, COALESCE(expected_cash, opening_cash) + ?),
                 synced = 0
             WHERE id = ?
-          `).run(totalDelta, totalDelta, inv.session_id);
+          `).run(totalDelta, cashDelta, inv.session_id);
         } catch (_) {}
       }
 
@@ -1810,13 +1933,16 @@ ipcMain.handle('get-categories', async () => {
               discount = ?,
               subtotal = ?,
               total = ?,
-              cash_paid = CASE WHEN UPPER(?) = 'CASH' THEN ? ELSE cash_paid END,
-              card_paid = CASE WHEN UPPER(?) = 'CARD' THEN ? ELSE card_paid END,
+              cash_paid = ?,
+              card_paid = ?,
+              other_paid = ?,
+              change_returned = ?,
+              balance_due = ?,
               synced_at = CURRENT_TIMESTAMP
             WHERE id = ? OR invoice_no = ?
           `, [
             itemsJson, payment_method, customer_name, customer_phone, cashier, pricing_type, discount, subtotal, total,
-            payment_method, total, payment_method, total,
+            nextCashPaidLocal, nextCardPaidLocal, nextOtherPaidLocal, nextChangeReturnedLocal, nextBalanceDueLocal,
             remoteId || '', invoiceNo || ''
           ]);
 
@@ -7858,12 +7984,137 @@ ipcMain.handle('add-promotion', (_, promo) => {
       const acct = db.prepare('SELECT balance FROM credit_accounts WHERE id = ?').get(account_id)
       if (!acct) throw new Error('Account not found')
       
-      db.prepare('UPDATE credit_accounts SET balance = balance - ?, synced = 0 WHERE id = ?').run(amount, account_id)
+      db.prepare('UPDATE credit_accounts SET balance = MAX(0, balance - ?), synced = 0 WHERE id = ?').run(amount, account_id)
       return db.prepare('INSERT INTO credit_transactions (account_id, type, amount, notes, synced) VALUES (?, ?, ?, ?, 0)').run(account_id, 'SETTLEMENT', amount, notes)
     })()
     setTimeout(() => runFullSync(db), 100);
     return res;
   })
+
+  ipcMain.handle('get-credit-account-details', async (_, { account_id }: { account_id: number }) => {
+    const acct: any = db.prepare('SELECT ca.*, c.name as customer_name, c.phone FROM credit_accounts ca JOIN customers c ON c.id = ca.customer_id WHERE ca.id = ?').get(account_id);
+    if (!acct) throw new Error('Account not found');
+
+    const txs: any[] = db.prepare('SELECT * FROM credit_transactions WHERE account_id = ? ORDER BY created_at DESC, id DESC').all(account_id);
+    const enriched: any[] = [];
+
+    for (const tx of txs) {
+      let inv: any = null;
+      let items: any[] = [];
+      let invoiceDeleted = false;
+      const isCharge = String(tx.type || '').toUpperCase() === 'CHARGE';
+
+      if (tx.reference_id) {
+        inv = db.prepare('SELECT * FROM invoices WHERE id = ? OR remote_id = ? OR invoice_no = ?').get(tx.reference_id, String(tx.reference_id), String(tx.reference_id));
+      }
+      if (!inv && tx.notes) {
+        const m = String(tx.notes).match(/INV[- ]?([A-Za-z0-9_-]+)/i);
+        if (m && m[1]) {
+          inv = db.prepare('SELECT * FROM invoices WHERE id = ? OR invoice_no = ? OR remote_id = ?').get(m[1], m[1], m[1]);
+        }
+      }
+
+      if (inv) {
+        try {
+          items = typeof inv.items === 'string' ? JSON.parse(inv.items || '[]') : (inv.items || []);
+        } catch (_) {
+          items = [];
+        }
+      } else if (isCharge) {
+        invoiceDeleted = true;
+      }
+
+      enriched.push({
+        ...tx,
+        invoice_deleted: invoiceDeleted,
+        invoice: inv ? {
+          id: inv.id,
+          invoice_no: inv.invoice_no || `INV-${inv.id}`,
+          total: inv.total,
+          subtotal: inv.subtotal,
+          discount: inv.discount,
+          payment_method: inv.payment_method,
+          cashier: inv.cashier,
+          created_at: inv.created_at,
+          items
+        } : null
+      });
+    }
+
+    // Also include any Credit invoices for this customer not yet linked in credit_transactions
+    const linkedInvIds = new Set(enriched.filter(t => t.invoice).map(t => Number(t.invoice.id)));
+    const unlinkedInvoices: any[] = db.prepare(`
+      SELECT * FROM invoices
+      WHERE customer_id = ? AND UPPER(payment_method) = 'CREDIT'
+      ORDER BY created_at DESC, id DESC
+    `).all(acct.customer_id);
+
+    for (const uInv of unlinkedInvoices) {
+      if (linkedInvIds.has(Number(uInv.id))) continue;
+      let items: any[] = [];
+      try { items = typeof uInv.items === 'string' ? JSON.parse(uInv.items || '[]') : (uInv.items || []); } catch (_) {}
+      enriched.push({
+        id: `inv-${uInv.id}`,
+        account_id: acct.id,
+        type: 'CHARGE',
+        amount: uInv.total,
+        reference_id: uInv.id,
+        notes: `Credit Sale ${uInv.invoice_no || 'INV-' + uInv.id}`,
+        created_at: uInv.created_at,
+        invoice_deleted: false,
+        unlinked: true,
+        invoice: {
+          id: uInv.id,
+          invoice_no: uInv.invoice_no || `INV-${uInv.id}`,
+          total: uInv.total,
+          subtotal: uInv.subtotal,
+          discount: uInv.discount,
+          payment_method: uInv.payment_method,
+          cashier: uInv.cashier,
+          created_at: uInv.created_at,
+          items
+        }
+      });
+    }
+
+    return { account: acct, transactions: enriched };
+  });
+
+  ipcMain.handle('delete-credit-transaction', async (_, { transaction_id }: { transaction_id: number }) => {
+    const res = db.transaction(() => {
+      const tx: any = db.prepare('SELECT * FROM credit_transactions WHERE id = ?').get(transaction_id);
+      if (!tx) throw new Error('Credit transaction not found');
+      const amt = Number(tx.amount || 0);
+      const tType = String(tx.type || '').toUpperCase();
+      if (tType === 'CHARGE' && amt > 0) {
+        db.prepare('UPDATE credit_accounts SET balance = MAX(0, balance - ?), synced = 0 WHERE id = ?').run(amt, tx.account_id);
+      } else if (tType === 'SETTLEMENT' && amt > 0) {
+        db.prepare('UPDATE credit_accounts SET balance = balance + ?, synced = 0 WHERE id = ?').run(amt, tx.account_id);
+      } else if (tType === 'REFUND' && amt > 0) {
+        db.prepare('UPDATE credit_accounts SET balance = balance + ?, synced = 0 WHERE id = ?').run(amt, tx.account_id);
+      }
+      db.prepare('DELETE FROM credit_transactions WHERE id = ?').run(transaction_id);
+      const updatedAcct: any = db.prepare('SELECT balance FROM credit_accounts WHERE id = ?').get(tx.account_id);
+      return { success: true, newBalance: updatedAcct?.balance ?? 0 };
+    })();
+    try {
+      BrowserWindow.getAllWindows().forEach(w => {
+        w.webContents.send('sync-data-updated');
+      });
+    } catch (_) {}
+    setTimeout(() => runFullSync(db), 100);
+    return res;
+  });
+
+  ipcMain.handle('adjust-credit-balance', (_, { account_id, new_balance }: { account_id: number; new_balance: number }) => {
+    const safeBalance = Math.max(0, Number(new_balance || 0));
+    db.prepare('UPDATE credit_accounts SET balance = ?, synced = 0 WHERE id = ?').run(safeBalance, account_id);
+    try {
+      BrowserWindow.getAllWindows().forEach(w => w.webContents.send('sync-data-updated'));
+    } catch (_) {}
+    setTimeout(() => runFullSync(db), 100);
+    return { success: true, balance: safeBalance };
+  });
 
   
   ipcMain.handle('get-baby-analytics', (_, { startDate, endDate }: any = {}) => {

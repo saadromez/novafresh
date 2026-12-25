@@ -594,6 +594,22 @@ export default function SettingsView() {
                   <span className="font-bold text-gray-700 text-sm">Auto-open Cash Drawer on Cash Sale</span>
                 </label>
 
+                <label className="flex items-start space-x-3 cursor-pointer">
+                  <input type="checkbox" className="w-5 h-5 mt-0.5 text-brand-primary rounded" checked={settings.askBeforePrint !== false} onChange={e => setSettings({...settings, askBeforePrint: e.target.checked})} />
+                  <div>
+                    <span className="font-bold text-gray-700 text-sm block">Ask before printing receipt</span>
+                    <span className="text-[11px] text-gray-500">When ON: asks Print / Skip after payment. When OFF: auto-prints receipt immediately without asking.</span>
+                  </div>
+                </label>
+
+                <label className="flex items-start space-x-3 cursor-pointer">
+                  <input type="checkbox" className="w-5 h-5 mt-0.5 text-brand-primary rounded" checked={settings.requirePinToVoid !== false} onChange={e => setSettings({...settings, requirePinToVoid: e.target.checked})} />
+                  <div>
+                    <span className="font-bold text-gray-700 text-sm block">Require Admin / Manager PIN to Void Cart or Last Item</span>
+                    <span className="text-[11px] text-gray-500">Cashiers can remove items when more than 1 item is in the cart, but need Admin/Manager PIN to void the cart or remove the last item.</span>
+                  </div>
+                </label>
+
                 <div className="flex items-center gap-3 pt-1">
                   <button 
                     type="button" 

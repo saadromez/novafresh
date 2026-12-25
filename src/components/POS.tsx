@@ -283,8 +283,58 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
   const [printError, setPrintError] = useState<string>('');
   const [agentOnline, setAgentOnline] = useState<boolean>(false);
   const [showInvoicePreview, setShowInvoicePreview] = useState<boolean>(false);
+  const [autoPrinting, setAutoPrinting] = useState<boolean>(false);
+  const [voidPinModal, setVoidPinModal] = useState<{ label: string; onApproved: () => void } | null>(null);
+  const [voidPinInput, setVoidPinInput] = useState<string>('');
+  const [voidPinError, setVoidPinError] = useState<string>('');
+  const [voidPinChecking, setVoidPinChecking] = useState<boolean>(false);
   const receiptDataRef = useRef<any>(null);
   receiptDataRef.current = receiptData;
+
+  const isAuthorizedVoidUser = () => {
+    const u = activeCashier || currentUser;
+    const role = String(u?.role || '').toLowerCase();
+    const uname = String(u?.username || '').toLowerCase();
+    return role === 'admin' || role === 'manager' || uname === 'admin';
+  };
+
+  const requestVoidAction = (label: string, action: () => void) => {
+    if (settings.requirePinToVoid === false || isAuthorizedVoidUser()) {
+      if (confirm(`${label}?`)) action();
+      return;
+    }
+    setVoidPinInput('');
+    setVoidPinError('');
+    setVoidPinModal({ label, onApproved: action });
+  };
+
+  const handleConfirmVoidPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!voidPinModal) return;
+    if (!voidPinInput.trim()) {
+      setVoidPinError('Please enter an Admin or Manager PIN.');
+      return;
+    }
+    setVoidPinChecking(true);
+    setVoidPinError('');
+    try {
+      // @ts-ignore
+      const res = await window.db.invoke('verify-admin-auth', { pin: voidPinInput.trim() });
+      if (res?.success) {
+        const fn = voidPinModal.onApproved;
+        setVoidPinModal(null);
+        setVoidPinInput('');
+        setVoidPinError('');
+        fn();
+      } else {
+        setVoidPinError(res?.error || 'Invalid Admin / Manager PIN.');
+      }
+    } catch (err: any) {
+      setVoidPinError(err?.message || 'Verification failed.');
+    } finally {
+      setVoidPinChecking(false);
+    }
+  };
 
   const [activeSession, setActiveSession] = useState<any>(null);
   const [showOpenSessionModal, setShowOpenSessionModal] = useState<boolean>(false);
@@ -907,8 +957,8 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
       }
       e.preventDefault();
       // F11: Clear Cart / Void
-      if (currentCartItems.length > 0 && confirm('Void / Clear all items from cart?')) {
-        cart.clearCart();
+      if (currentCartItems.length > 0) {
+        requestVoidAction('Void / Clear all items from cart', () => cart.clearCart());
       }
     } else if (e.key === 'F12') {
       e.preventDefault();
@@ -1916,7 +1966,21 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
       setAppliedVoucher(null);
       setShowCheckout(false);
       setActiveCustomer(null);
-      setReceiptData(receipt);
+      if (settings.askBeforePrint === false) {
+        setAutoPrinting(true);
+        setReceiptData(receipt);
+        setTimeout(async () => {
+          try {
+            await executePrint(receipt);
+          } finally {
+            setReceiptData(null);
+            setAutoPrinting(false);
+          }
+        }, 50);
+      } else {
+        setAutoPrinting(false);
+        setReceiptData(receipt);
+      }
       loadInitialData();
     } catch (err: any) {
       alert('Checkout error: ' + err.message);
@@ -2721,9 +2785,15 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
 
                     {/* Delete Item */}
                     <button 
-                      onClick={() => cart.removeItem(item.cartId)}
+                      onClick={() => {
+                        if (cart.items.length <= 1) {
+                          requestVoidAction('Remove the last item from cart', () => cart.removeItem(item.cartId));
+                        } else {
+                          cart.removeItem(item.cartId);
+                        }
+                      }}
                       className="text-slate-400 hover:text-rose-600 p-1 transition-colors cursor-pointer"
-                      title="Remove item"
+                      title={cart.items.length <= 1 ? 'Remove last item (Manager PIN required for cashiers)' : 'Remove item'}
                     >
                       <Trash2 size={14} />
                     </button>
@@ -2822,7 +2892,7 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
             {cart.items.length > 0 && (
               <button 
                 onClick={() => {
-                  if (confirm('Clear all items from basket?')) cart.clearCart();
+                  requestVoidAction('Clear all items from basket', () => cart.clearCart());
                 }}
                 className="text-[11px] font-bold text-rose-600 hover:underline flex items-center gap-1 cursor-pointer"
               >
@@ -2960,8 +3030,8 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
                 sub="F11 / Del" 
                 color="#EF4444" 
                 onClick={() => {
-                  if (cart.items.length > 0 && confirm('Void / Clear all items from cart?')) {
-                    cart.clearCart();
+                  if (cart.items.length > 0) {
+                    requestVoidAction('Void / Clear all items from cart', () => cart.clearCart());
                   }
                 }} 
               />
@@ -4727,8 +4797,58 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
         />
       )}
 
+      {/* ── VOID / CLEAR CART APPROVAL PIN MODAL ── */}
+      {voidPinModal && (
+        <div className="fixed inset-0 bg-black/60 z-[120] flex items-center justify-center p-4 backdrop-blur-sm">
+          <div className="bg-white rounded-3xl p-6 sm:p-7 shadow-2xl w-full max-w-sm border border-gray-100">
+            <h3 className="text-lg font-black text-brand-dark mb-1">Authorization Required</h3>
+            <p className="text-xs text-gray-500 mb-4">
+              Cashiers cannot <strong>{voidPinModal.label.toLowerCase()}</strong> without an Admin or Manager PIN.
+            </p>
+            <form onSubmit={handleConfirmVoidPin} className="space-y-3">
+              <div>
+                <label className="block text-xs font-bold text-gray-600 mb-1">Admin / Manager PIN</label>
+                <input
+                  type="password"
+                  autoFocus
+                  value={voidPinInput}
+                  onChange={e => setVoidPinInput(e.target.value)}
+                  placeholder="Enter PIN..."
+                  className="w-full border-2 border-gray-200 focus:border-rose-500 rounded-xl px-4 py-2.5 text-center text-lg font-black tracking-widest outline-none"
+                />
+              </div>
+              {voidPinError && (
+                <p className="text-xs font-bold text-rose-600 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+                  {voidPinError}
+                </p>
+              )}
+              <div className="flex gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setVoidPinModal(null);
+                    setVoidPinInput('');
+                    setVoidPinError('');
+                  }}
+                  className="flex-1 py-2.5 rounded-xl font-bold text-sm text-gray-600 bg-gray-100 hover:bg-gray-200"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={voidPinChecking}
+                  className="flex-1 py-2.5 rounded-xl font-bold text-sm text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50"
+                >
+                  {voidPinChecking ? 'Checking...' : 'Approve & Void'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* ── POST-CHECKOUT PRINT CONFIRMATION MODAL ── */}
-      {receiptData && (
+      {receiptData && !autoPrinting && (
         <div className="fixed inset-0 bg-black/60 z-[100] flex items-center justify-center p-4 backdrop-blur-sm print:hidden">
           <div className="bg-white rounded-3xl p-6 sm:p-8 shadow-2xl flex flex-col w-full max-w-md max-h-[92vh] overflow-y-auto border border-gray-100">
             <div className="flex justify-between items-center mb-4">
