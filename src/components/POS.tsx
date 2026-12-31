@@ -1811,20 +1811,19 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
       }))
     };
 
-    // 1. Try C# Print Agent (localhost:7777)
+    // 1. Try C# Print Agent (localhost:7777) — queued, retried up to 3x, and auto-launches if needed
     try {
-      const isUp = await isAgentRunning();
-      setAgentOnline(isUp);
-      if (isUp) {
-        const res = await printReceiptViaAgent(payload);
-        if (res.ok) {
-          setPrintStatus('success');
-          return;
-        } else {
-          setPrintError(res.error || 'Print agent error');
-        }
+      const res = await printReceiptViaAgent(payload);
+      if (res.ok) {
+        setAgentOnline(true);
+        setPrintStatus('success');
+        return { ok: true, usedFallback: false };
+      } else {
+        setAgentOnline(false);
+        setPrintError(res.error || 'Print agent error');
       }
     } catch (e: any) {
+      setAgentOnline(false);
       setPrintError(e.message || 'Print agent connection failed');
     }
 
@@ -1832,9 +1831,11 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
     try {
       window.print();
       setPrintStatus('success');
+      return { ok: true, usedFallback: true };
     } catch (e: any) {
       setPrintStatus('error');
       setPrintError(e.message || 'System print failed');
+      return { ok: false, usedFallback: true };
     }
   };
 
@@ -1990,12 +1991,22 @@ export default function POS({ currentUser, onUserChange, onExitToBackoffice, onN
         setReceiptData(receipt);
         setTimeout(async () => {
           try {
-            await executePrint(receipt);
-          } finally {
+            const printRes = await executePrint(receipt);
+            if (!printRes || !printRes.ok) {
+              // Keep receipt modal open so cashier sees the error and can retry
+              setAutoPrinting(false);
+              return;
+            }
+            if (printRes.usedFallback) {
+              // Keep hidden print container mounted briefly for system print spooler
+              await new Promise(res => setTimeout(res, 600));
+            }
             setReceiptData(null);
             setAutoPrinting(false);
+          } catch {
+            setAutoPrinting(false);
           }
-        }, 50);
+        }, 120);
       } else {
         setAutoPrinting(false);
         setReceiptData(receipt);
