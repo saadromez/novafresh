@@ -1111,18 +1111,44 @@ export async function pushUnsyncedData(db: Database.Database) {
 
   // 6. Push local employees / users to remote MariaDB
   try {
+    // First flush any queued offline user/employee deletions
+    try {
+      const pendingUserDels: any[] = db.prepare("SELECT id, table_name, record_id FROM pending_deleted_records WHERE table_name = 'users' OR table_name = 'employees'").all();
+      for (const del of pendingUserDels) {
+        const rid = String(del.record_id || '').trim();
+        if (!rid) { db.prepare('DELETE FROM pending_deleted_records WHERE id = ?').run(del.id); continue; }
+        await pool.query('UPDATE novafreshmart_employees SET is_active = 0, updated_at = NOW() WHERE id = ? OR LOWER(username) = LOWER(?) OR LOWER(name) = LOWER(?)', [rid, rid, rid]).catch(() => {});
+        await pool.query('INSERT INTO novafreshmart_deleted_records (table_name, record_id) VALUES (?, ?)', [del.table_name, rid]).catch(() => {});
+        db.prepare('DELETE FROM pending_deleted_records WHERE id = ?').run(del.id);
+      }
+    } catch (_) {}
+
     let deletedUserIds = new Set<string>();
     try {
       deletedUserIds = new Set(
-        db.prepare("SELECT record_id FROM deleted_records_processed WHERE table_name = 'users' OR table_name = 'employees'").all().map((r: any) => String(r.record_id))
+        db.prepare("SELECT record_id FROM deleted_records_processed WHERE table_name = 'users' OR table_name = 'employees'").all().map((r: any) => String(r.record_id || '').trim().toLowerCase())
       );
     } catch (_) {}
+
+    const isUserDeleted = (empRemoteId: string, unameOrName: string) => {
+      const lowU = String(unameOrName || '').trim().toLowerCase();
+      if (!lowU || lowU === 'admin') return false;
+      const slug = lowU.replace(/[^a-z0-9]/g, '');
+      return (
+        deletedUserIds.has(String(empRemoteId || '').trim().toLowerCase()) ||
+        deletedUserIds.has(lowU) ||
+        deletedUserIds.has(`emp-${slug}`)
+      );
+    };
 
     const localUsers: any[] = db.prepare('SELECT * FROM users').all();
     const ALL_ADMIN_PERMS = JSON.stringify(['POS', 'Inventory', 'GRN', 'Reports', 'Customers', 'Suppliers', 'Vouchers', 'Promotions', 'Expenses', 'Branches', 'Settings', 'Users', 'Refunds', 'Discounts', 'Delete Invoice', 'View Invoices', 'Edit Invoices', 'Custom Items', 'Backup Hub']);
     for (const u of localUsers) {
       const empRemoteId = u.remote_id || `EMP-${String(u.username).toLowerCase().replace(/[^a-z0-9]/g, '')}`;
-      if (deletedUserIds.has(empRemoteId) || (deletedUserIds.has(String(u.username)) && u.username.toLowerCase() !== 'admin')) continue;
+      if (isUserDeleted(empRemoteId, String(u.username))) {
+        db.prepare("DELETE FROM users WHERE id = ? AND LOWER(username) != 'admin'").run(u.id);
+        continue;
+      }
       const permsStr = u.role === 'Admin' ? ALL_ADMIN_PERMS : (typeof u.permissions === 'string' ? u.permissions : JSON.stringify(u.permissions || ['POS']));
       await pool.query(`
         INSERT INTO novafreshmart_employees (
@@ -1160,12 +1186,16 @@ export async function pushUnsyncedData(db: Database.Database) {
       ]);
     }
 
-    // Also push staff from employees table if any exist
+    // Also push staff from employees table if any exist (skipping deleted users/employees so they NEVER resurrect!)
     try {
       const staffList: any[] = db.prepare('SELECT * FROM employees').all();
       for (const st of staffList) {
         if (!st.name) continue;
         const empId = `STAFF-${st.id}`;
+        if (isUserDeleted(empId, String(st.name))) {
+          db.prepare('DELETE FROM employees WHERE id = ?').run(st.id);
+          continue;
+        }
         await pool.query(`
           INSERT INTO novafreshmart_employees (
             id, branch_id, username, pin, role, name, phone, permissions, allowed_terminals, nic, salary, is_active
@@ -1893,9 +1923,13 @@ export async function pullLatestData(db: Database.Database) {
             try { db.prepare('DELETE FROM terminals WHERE id = ?').run(row.record_id); } catch (_) {}
           } else if (row.table_name === 'users' || row.table_name === 'employees') {
             try {
-              const rawId = String(row.record_id).replace(/^EMP-/, '').replace(/^STAFF-/, '');
-              db.prepare("DELETE FROM users WHERE (id = ? OR id = ? OR username = ?) AND LOWER(username) != 'admin'").run(rawId, row.record_id, row.record_id);
-              db.prepare('DELETE FROM employees WHERE id = ? OR id = ? OR name = ?').run(rawId, row.record_id, row.record_id);
+              const rawRec = String(row.record_id || '').trim();
+              const rawId = rawRec.replace(/^EMP-/i, '').replace(/^STAFF-/i, '');
+              const slug = rawId.toLowerCase().replace(/[^a-z0-9]/g, '');
+              db.prepare("DELETE FROM users WHERE (id = ? OR id = ? OR LOWER(TRIM(username)) = LOWER(?) OR LOWER(TRIM(username)) = LOWER(?) OR LOWER(REPLACE(username, ' ', '')) = ? OR LOWER(remote_id) = LOWER(?)) AND LOWER(username) != 'admin'")
+                .run(rawId, rawRec, rawRec, rawId, slug, rawRec);
+              db.prepare("DELETE FROM employees WHERE id = ? OR id = ? OR LOWER(TRIM(name)) = LOWER(?) OR LOWER(TRIM(name)) = LOWER(?) OR LOWER(REPLACE(name, ' ', '')) = ?")
+                .run(rawId, rawRec, rawRec, rawId, slug);
             } catch (_) {}
           }
           markDel.run(row.id, row.table_name, row.record_id);
@@ -2248,6 +2282,13 @@ export async function pullLatestData(db: Database.Database) {
 
   // 4. Pull all employees from remote MariaDB across all branches
   try {
+    let deletedEmpSet = new Set<string>();
+    try {
+      deletedEmpSet = new Set(
+        db.prepare("SELECT record_id FROM deleted_records_processed WHERE table_name = 'users' OR table_name = 'employees'").all().map((r: any) => String(r.record_id || '').trim().toLowerCase())
+      );
+    } catch (_) {}
+
     const [remoteEmps]: any = await pool.query(`
       SELECT * FROM novafreshmart_employees 
       WHERE is_active = 1
@@ -2271,13 +2312,21 @@ export async function pullLatestData(db: Database.Database) {
           updated_at = excluded.updated_at
       `);
 
-      const findStaff = db.prepare("SELECT id FROM employees WHERE name = ? OR (nic IS NOT NULL AND nic != '' AND nic = ?)");
+      const findStaff = db.prepare("SELECT id FROM employees WHERE LOWER(TRIM(name)) = LOWER(?) OR (nic IS NOT NULL AND nic != '' AND nic = ?)");
       const insertStaff = db.prepare('INSERT INTO employees (name, nic, phone, basic_salary) VALUES (?, ?, ?, ?)');
       const updateStaff = db.prepare('UPDATE employees SET nic = COALESCE(?, nic), phone = COALESCE(?, phone), basic_salary = COALESCE(?, basic_salary) WHERE id = ?');
 
       const ALL_ADMIN_PERMS = JSON.stringify(['POS', 'Inventory', 'GRN', 'Reports', 'Customers', 'Suppliers', 'Vouchers', 'Promotions', 'Expenses', 'Branches', 'Settings', 'Users', 'Refunds', 'Discounts', 'Delete Invoice', 'View Invoices', 'Edit Invoices', 'Custom Items', 'Backup Hub']);
       db.transaction(() => {
         for (const emp of remoteEmps) {
+          const lowU = String(emp.username || '').trim().toLowerCase();
+          const lowName = String(emp.name || '').trim().toLowerCase();
+          const lowId = String(emp.id || '').trim().toLowerCase();
+          const slug = lowU.replace(/[^a-z0-9]/g, '');
+          if (lowU !== 'admin' && (deletedEmpSet.has(lowId) || deletedEmpSet.has(lowU) || deletedEmpSet.has(lowName) || deletedEmpSet.has(`emp-${slug}`))) {
+            continue;
+          }
+
           const perms = emp.role === 'Admin' ? ALL_ADMIN_PERMS : (emp.permissions || JSON.stringify(['POS']));
           upsertEmp.run(
             emp.username,
@@ -2313,14 +2362,19 @@ export async function pullLatestData(db: Database.Database) {
       } catch (_) {}
     }
 
-    // Also remove inactive employees from local users table
+    // Also remove inactive employees from BOTH local users and employees tables
     try {
-      const [inactiveEmps]: any = await pool.query('SELECT username FROM novafreshmart_employees WHERE is_active = 0');
+      const [inactiveEmps]: any = await pool.query('SELECT id, username, name FROM novafreshmart_employees WHERE is_active = 0');
       if (Array.isArray(inactiveEmps) && inactiveEmps.length > 0) {
         db.transaction(() => {
           for (const ie of inactiveEmps) {
-            if (ie.username && ie.username.toLowerCase() !== 'admin') {
-              db.prepare("DELETE FROM users WHERE username = ? AND LOWER(username) != 'admin'").run(ie.username);
+            const u = String(ie.username || '').trim();
+            const n = String(ie.name || '').trim();
+            if (u && u.toLowerCase() !== 'admin') {
+              db.prepare("DELETE FROM users WHERE LOWER(TRIM(username)) = LOWER(?) AND LOWER(username) != 'admin'").run(u);
+              db.prepare("DELETE FROM employees WHERE LOWER(TRIM(name)) = LOWER(?) OR LOWER(TRIM(name)) = LOWER(?)").run(u, n || u);
+            } else if (n && n.toLowerCase() !== 'admin') {
+              db.prepare("DELETE FROM employees WHERE LOWER(TRIM(name)) = LOWER(?)").run(n);
             }
           }
         })();
@@ -3454,40 +3508,60 @@ export async function pullEmployeesOnly(db: Database.Database) {
   if (!isOnline) return;
   const pool = getRemotePool();
   try {
+    let deletedEmpSet = new Set<string>();
+    try {
+      deletedEmpSet = new Set(
+        db.prepare("SELECT record_id FROM deleted_records_processed WHERE table_name = 'users' OR table_name = 'employees'").all().map((r: any) => String(r.record_id || '').trim().toLowerCase())
+      );
+    } catch (_) {}
+
     const [remoteEmps]: any = await pool.query('SELECT * FROM novafreshmart_employees WHERE is_active = 1');
-    if (!Array.isArray(remoteEmps) || remoteEmps.length === 0) return;
-    const ALL_ADMIN_PERMS = JSON.stringify(['POS', 'Inventory', 'GRN', 'Reports', 'Customers', 'Suppliers', 'Vouchers', 'Promotions', 'Expenses', 'Branches', 'Settings', 'Users', 'Refunds', 'Discounts', 'Delete Invoice', 'View Invoices', 'Edit Invoices', 'Custom Items', 'Backup Hub']);
-    const upsertEmp = db.prepare(`
-      INSERT INTO users (username, pin, role, permissions, phone, nic, address, salary, bank_account, branch_id, allowed_terminals, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(username) DO UPDATE SET
-        pin = excluded.pin,
-        role = excluded.role,
-        permissions = COALESCE(excluded.permissions, users.permissions),
-        phone = COALESCE(excluded.phone, users.phone),
-        branch_id = excluded.branch_id,
-        allowed_terminals = COALESCE(excluded.allowed_terminals, users.allowed_terminals),
-        updated_at = excluded.updated_at
-    `);
-    db.transaction(() => {
-      for (const emp of remoteEmps) {
-        const perms = emp.role === 'Admin' ? ALL_ADMIN_PERMS : (emp.permissions || JSON.stringify(['POS']));
-        upsertEmp.run(
-          emp.username, emp.pin, emp.role || 'Cashier', perms,
-          emp.phone || null, emp.nic || null, emp.address || null,
-          Number(emp.salary || 0), emp.bank_account || null,
-          emp.branch_id || 'ALL', emp.allowed_terminals || 'ALL',
-          emp.updated_at ? String(emp.updated_at) : null
-        );
-      }
-    })();
-    // Remove deactivated users
-    const [inactiveEmps]: any = await pool.query('SELECT username FROM novafreshmart_employees WHERE is_active = 0');
+    if (Array.isArray(remoteEmps) && remoteEmps.length > 0) {
+      const ALL_ADMIN_PERMS = JSON.stringify(['POS', 'Inventory', 'GRN', 'Reports', 'Customers', 'Suppliers', 'Vouchers', 'Promotions', 'Expenses', 'Branches', 'Settings', 'Users', 'Refunds', 'Discounts', 'Delete Invoice', 'View Invoices', 'Edit Invoices', 'Custom Items', 'Backup Hub']);
+      const upsertEmp = db.prepare(`
+        INSERT INTO users (username, pin, role, permissions, phone, nic, address, salary, bank_account, branch_id, allowed_terminals, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(username) DO UPDATE SET
+          pin = excluded.pin,
+          role = excluded.role,
+          permissions = COALESCE(excluded.permissions, users.permissions),
+          phone = COALESCE(excluded.phone, users.phone),
+          branch_id = excluded.branch_id,
+          allowed_terminals = COALESCE(excluded.allowed_terminals, users.allowed_terminals),
+          updated_at = excluded.updated_at
+      `);
+      db.transaction(() => {
+        for (const emp of remoteEmps) {
+          const lowU = String(emp.username || '').trim().toLowerCase();
+          const lowName = String(emp.name || '').trim().toLowerCase();
+          const lowId = String(emp.id || '').trim().toLowerCase();
+          const slug = lowU.replace(/[^a-z0-9]/g, '');
+          if (lowU !== 'admin' && (deletedEmpSet.has(lowId) || deletedEmpSet.has(lowU) || deletedEmpSet.has(lowName) || deletedEmpSet.has(`emp-${slug}`))) {
+            continue;
+          }
+          const perms = emp.role === 'Admin' ? ALL_ADMIN_PERMS : (emp.permissions || JSON.stringify(['POS']));
+          upsertEmp.run(
+            emp.username, emp.pin, emp.role || 'Cashier', perms,
+            emp.phone || null, emp.nic || null, emp.address || null,
+            Number(emp.salary || 0), emp.bank_account || null,
+            emp.branch_id || 'ALL', emp.allowed_terminals || 'ALL',
+            emp.updated_at ? String(emp.updated_at) : null
+          );
+        }
+      })();
+    }
+    // Remove deactivated users from BOTH users and employees tables
+    const [inactiveEmps]: any = await pool.query('SELECT username, name FROM novafreshmart_employees WHERE is_active = 0');
     if (Array.isArray(inactiveEmps) && inactiveEmps.length > 0) {
       db.transaction(() => {
         for (const ie of inactiveEmps) {
-          if (ie.username && ie.username.toLowerCase() !== 'admin') {
-            db.prepare("DELETE FROM users WHERE username = ? AND LOWER(username) != 'admin'").run(ie.username);
+          const u = String(ie.username || '').trim();
+          const n = String(ie.name || '').trim();
+          if (u && u.toLowerCase() !== 'admin') {
+            db.prepare("DELETE FROM users WHERE LOWER(TRIM(username)) = LOWER(?) AND LOWER(username) != 'admin'").run(u);
+            db.prepare("DELETE FROM employees WHERE LOWER(TRIM(name)) = LOWER(?) OR LOWER(TRIM(name)) = LOWER(?)").run(u, n || u);
+          } else if (n && n.toLowerCase() !== 'admin') {
+            db.prepare("DELETE FROM employees WHERE LOWER(TRIM(name)) = LOWER(?)").run(n);
           }
         }
       })();

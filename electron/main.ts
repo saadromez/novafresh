@@ -9238,30 +9238,70 @@ ipcMain.handle('get-expenses', (_, { startDate, endDate }) => {
     setTimeout(() => runFullSync(db), 100);
   });
   ipcMain.handle('delete-user', async (e, id) => {
-    const user: any = db.prepare('SELECT username FROM users WHERE id = ?').get(id);
-    const res = db.prepare("DELETE FROM users WHERE id = ? AND LOWER(username) != 'admin'").run(id);
-    if (res.changes > 0) {
-      const cleanUsername = String(user?.username || '').trim();
-      const empRemoteId = `EMP-${cleanUsername.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+    const user: any = db.prepare('SELECT id, username, remote_id FROM users WHERE id = ?').get(id);
+    if (!user) return { success: false };
+    const cleanUsername = String(user.username || '').trim();
+    if (cleanUsername.toLowerCase() === 'admin') return { success: false, error: 'Cannot delete Admin account' };
+
+    const slug = cleanUsername.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const empRemoteId = user.remote_id || `EMP-${slug}`;
+    const staffRows: any[] = db.prepare('SELECT id, name FROM employees WHERE LOWER(TRIM(name)) = LOWER(?) OR LOWER(REPLACE(name, " ", "")) = ?').all(cleanUsername, slug);
+
+    const res = db.transaction(() => {
+      const r = db.prepare("DELETE FROM users WHERE id = ? AND LOWER(username) != 'admin'").run(id);
+      for (const st of staffRows) {
+        db.prepare('DELETE FROM employees WHERE id = ?').run(st.id);
+      }
       try {
-        db.prepare('INSERT OR IGNORE INTO deleted_records_processed (table_name, record_id) VALUES (?, ?)').run('users', empRemoteId);
-        if (cleanUsername) {
-          db.prepare('INSERT OR IGNORE INTO deleted_records_processed (table_name, record_id) VALUES (?, ?)').run('users', cleanUsername);
+        const markDel = db.prepare('INSERT OR IGNORE INTO deleted_records_processed (table_name, record_id) VALUES (?, ?)');
+        markDel.run('users', empRemoteId);
+        markDel.run('users', cleanUsername);
+        markDel.run('users', cleanUsername.toLowerCase());
+        for (const st of staffRows) {
+          markDel.run('employees', `STAFF-${st.id}`);
+          markDel.run('users', `STAFF-${st.id}`);
         }
       } catch (_) {}
       try {
-        const isOnline = await checkRemoteConnection(2000);
+        const queueDel = db.prepare('INSERT OR IGNORE INTO pending_deleted_records (table_name, record_id) VALUES (?, ?)');
+        queueDel.run('users', empRemoteId);
+        queueDel.run('users', cleanUsername);
+        for (const st of staffRows) {
+          queueDel.run('employees', `STAFF-${st.id}`);
+        }
+      } catch (_) {}
+      return r;
+    })();
+
+    if (res.changes > 0) {
+      try {
+        const isOnline = await checkRemoteConnection(2500);
         if (isOnline) {
           const pool = getRemotePool();
-          await pool.query('UPDATE novafreshmart_employees SET is_active = 0, updated_at = NOW() WHERE id = ? OR username = ?', [empRemoteId, cleanUsername]);
+          const idsToDeactivate = [empRemoteId, ...staffRows.map(s => `STAFF-${s.id}`)];
+          await pool.query(
+            'UPDATE novafreshmart_employees SET is_active = 0, updated_at = NOW() WHERE id IN (?) OR LOWER(username) = LOWER(?) OR LOWER(name) = LOWER(?)',
+            [idsToDeactivate, cleanUsername, cleanUsername]
+          );
           await pool.query('INSERT INTO novafreshmart_deleted_records (table_name, record_id) VALUES (?, ?)', ['users', empRemoteId]);
+          await pool.query('INSERT INTO novafreshmart_deleted_records (table_name, record_id) VALUES (?, ?)', ['users', cleanUsername]);
+          for (const st of staffRows) {
+            await pool.query('INSERT INTO novafreshmart_deleted_records (table_name, record_id) VALUES (?, ?)', ['employees', `STAFF-${st.id}`]);
+          }
+          try {
+            db.prepare("DELETE FROM pending_deleted_records WHERE (table_name = 'users' OR table_name = 'employees') AND (LOWER(record_id) = LOWER(?) OR LOWER(record_id) = LOWER(?))").run(empRemoteId, cleanUsername);
+            for (const st of staffRows) {
+              db.prepare("DELETE FROM pending_deleted_records WHERE table_name = 'employees' AND record_id = ?").run(`STAFF-${st.id}`);
+            }
+          } catch (_) {}
         }
-      } catch(err: any) {
-        console.warn('[delete-user] Remote employee delete error:', err?.message || err);
+      } catch (err: any) {
+        console.warn('[delete-user] Remote employee delete error (queued for sync):', err?.message || err);
       }
       broadcastUsersUpdated();
       setTimeout(() => runFullSync(db), 100);
     }
+    return { success: true };
   });
 
   // User Roles IPC Handlers
@@ -9294,11 +9334,52 @@ ipcMain.handle('add-employee', async (e, emp) => {
   return res;
 });
 ipcMain.handle('delete-employee', async (e, id) => {
-  const res = db.prepare('DELETE FROM employees WHERE id = ?').run(id);
+  const st: any = db.prepare('SELECT id, name FROM employees WHERE id = ?').get(id);
+  const staffRemoteId = `STAFF-${id}`;
+  const cleanName = String(st?.name || '').trim();
+  const slug = cleanName.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const res = db.transaction(() => {
+    const r = db.prepare('DELETE FROM employees WHERE id = ?').run(id);
+    if (cleanName && cleanName.toLowerCase() !== 'admin') {
+      db.prepare("DELETE FROM users WHERE (LOWER(TRIM(username)) = LOWER(?) OR LOWER(REPLACE(username, ' ', '')) = ?) AND LOWER(username) != 'admin'").run(cleanName, slug);
+    }
+    try {
+      const markDel = db.prepare('INSERT OR IGNORE INTO deleted_records_processed (table_name, record_id) VALUES (?, ?)');
+      markDel.run('employees', staffRemoteId);
+      markDel.run('users', staffRemoteId);
+      if (cleanName && cleanName.toLowerCase() !== 'admin') {
+        markDel.run('users', cleanName);
+        markDel.run('users', `EMP-${slug}`);
+      }
+      const queueDel = db.prepare('INSERT OR IGNORE INTO pending_deleted_records (table_name, record_id) VALUES (?, ?)');
+      queueDel.run('employees', staffRemoteId);
+      if (cleanName && cleanName.toLowerCase() !== 'admin') {
+        queueDel.run('users', cleanName);
+      }
+    } catch (_) {}
+    return r;
+  })();
   try {
-    const pool = getRemotePool();
-    await pool.query('UPDATE novafreshmart_employees SET is_active = 0 WHERE id = ?', [`STAFF-${id}`]);
-  } catch (_) {}
+    const isOnline = await checkRemoteConnection(2500);
+    if (isOnline) {
+      const pool = getRemotePool();
+      await pool.query(
+        'UPDATE novafreshmart_employees SET is_active = 0, updated_at = NOW() WHERE id = ? OR (LOWER(name) = LOWER(?) AND ? != "") OR (LOWER(username) = LOWER(?) AND ? != "")',
+        [staffRemoteId, cleanName, cleanName, cleanName, cleanName]
+      );
+      await pool.query('INSERT INTO novafreshmart_deleted_records (table_name, record_id) VALUES (?, ?)', ['employees', staffRemoteId]);
+      if (cleanName && cleanName.toLowerCase() !== 'admin') {
+        await pool.query('INSERT INTO novafreshmart_deleted_records (table_name, record_id) VALUES (?, ?)', ['users', cleanName]);
+      }
+      try {
+        db.prepare("DELETE FROM pending_deleted_records WHERE (table_name = 'employees' AND record_id = ?) OR (table_name = 'users' AND LOWER(record_id) = LOWER(?))").run(staffRemoteId, cleanName);
+      } catch (_) {}
+    }
+  } catch (err: any) {
+    console.warn('[delete-employee] Remote delete warning (queued for sync):', err?.message || err);
+  }
+  broadcastUsersUpdated();
+  setTimeout(() => runFullSync(db), 100);
   return res;
 });
 ipcMain.handle('update-employee', async (e, emp) => {
