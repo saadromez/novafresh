@@ -36,10 +36,14 @@ export default function PurchasingView({ suppliers, products, loadProducts, load
     loadPOs()
     loadGRNs()
 
+    let syncTimer: any = null
     const onSync = () => {
-      loadPOs()
-      loadGRNs()
-      if (loadProducts) loadProducts()
+      if (syncTimer) clearTimeout(syncTimer)
+      syncTimer = setTimeout(() => {
+        loadPOs()
+        loadGRNs()
+        if (loadProducts) loadProducts()
+      }, 300)
     }
 
     // @ts-ignore
@@ -53,6 +57,7 @@ export default function PurchasingView({ suppliers, products, loadProducts, load
     }
 
     return () => {
+      if (syncTimer) clearTimeout(syncTimer)
       // @ts-ignore
       if (window.ipcRenderer?.off) {
         // @ts-ignore

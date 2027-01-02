@@ -102,9 +102,13 @@ export default function ProductsView({ products, loadProducts, currentUser }: an
 
   useEffect(() => {
     loadMeta();
+    let refreshTimer: any = null;
     const refreshHandler = () => {
-      loadMeta();
-      if (loadProducts) loadProducts();
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        loadMeta();
+        if (loadProducts) loadProducts();
+      }, 300);
     };
     // @ts-ignore
     if (window.ipcRenderer?.on) {
@@ -114,6 +118,7 @@ export default function ProductsView({ products, loadProducts, currentUser }: an
       window.ipcRenderer.on('sync-data-updated', refreshHandler);
     }
     return () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
       // @ts-ignore
       if (window.ipcRenderer?.off) {
         // @ts-ignore

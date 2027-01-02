@@ -1,13 +1,32 @@
 import { ipcRenderer, contextBridge } from 'electron'
 
+const listenerMap = new Map<string, WeakMap<(...args: any[]) => void, (...args: any[]) => void>>()
+
 contextBridge.exposeInMainWorld('ipcRenderer', {
   on(...args: Parameters<typeof ipcRenderer.on>) {
     const [channel, listener] = args
-    return ipcRenderer.on(channel, (event, ...args) => listener(event, ...args))
+    let channelMap = listenerMap.get(channel)
+    if (!channelMap) {
+      channelMap = new WeakMap()
+      listenerMap.set(channel, channelMap)
+    }
+    const existing = channelMap.get(listener)
+    if (existing) {
+      ipcRenderer.removeListener(channel, existing as any)
+    }
+    const wrapped = (event: any, ...rest: any[]) => listener(event, ...rest)
+    channelMap.set(listener, wrapped)
+    return ipcRenderer.on(channel, wrapped)
   },
   off(...args: Parameters<typeof ipcRenderer.off>) {
-    const [channel, ...omit] = args
-    return ipcRenderer.off(channel, ...omit)
+    const [channel, listener] = args
+    const channelMap = listenerMap.get(channel)
+    const wrapped = channelMap?.get(listener)
+    if (wrapped) {
+      channelMap?.delete(listener)
+      return ipcRenderer.removeListener(channel, wrapped as any)
+    }
+    return ipcRenderer.off(channel, listener)
   },
   send(...args: Parameters<typeof ipcRenderer.send>) {
     const [channel, ...omit] = args

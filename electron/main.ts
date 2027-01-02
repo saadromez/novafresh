@@ -2123,15 +2123,20 @@ ipcMain.handle('get-categories', async () => {
     }
   })
 
+  let catalogBroadcastTimer: NodeJS.Timeout | null = null;
   function broadcastCatalogUpdated() {
-    try {
-      BrowserWindow.getAllWindows().forEach(w => {
-        if (!w.isDestroyed()) {
-          w.webContents.send('products-updated');
-          w.webContents.send('sync-data-updated');
-        }
-      });
-    } catch (_) {}
+    if (catalogBroadcastTimer) clearTimeout(catalogBroadcastTimer);
+    catalogBroadcastTimer = setTimeout(() => {
+      catalogBroadcastTimer = null;
+      try {
+        BrowserWindow.getAllWindows().forEach(w => {
+          if (!w.isDestroyed()) {
+            w.webContents.send('products-updated');
+            w.webContents.send('sync-data-updated');
+          }
+        });
+      } catch (_) {}
+    }, 250);
   }
 
   function getEarliestActiveBatchExpiry(productId: number): string | null {
