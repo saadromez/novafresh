@@ -7323,91 +7323,92 @@ ipcMain.handle('approve-grn', async (_, { grnId, approvedBy }: any = {}) => {
       return { success: true };
     })();
 
-    // Real-time direct push to online MariaDB
-    try {
-      const isOnline = await checkRemoteConnection(5000);
-      if (isOnline) {
-        const pool = getRemotePool();
-        const grnRow: any = db.prepare('SELECT * FROM grn WHERE id = ?').get(grnId);
-        const grnRemoteId = grnRow?.remote_id || `GRN-${grnId}`;
-
-        // 1. Update products stock and push ledger entries to MariaDB
-        for (const item of itemsToSync) {
-          const prod: any = db.prepare('SELECT * FROM products WHERE id = ?').get(item.product_id);
-          if (prod) {
-            await pool.query(
-              `UPDATE novafreshmart_products 
-               SET stock=?, cost_price=CASE WHEN ?>0 THEN ? ELSE cost_price END, price=CASE WHEN ?>0 THEN ? ELSE price END, wholesale_price=CASE WHEN ?>0 THEN ? ELSE wholesale_price END, expiry_date=COALESCE(?, expiry_date), updated_at=NOW() 
-               WHERE id=? OR (barcode=? AND barcode IS NOT NULL AND barcode!='')`,
-              [prod.stock, prod.cost_price || 0, prod.cost_price || 0, prod.price || 0, prod.price || 0, prod.wholesale_price || 0, prod.wholesale_price || 0, prod.expiry_date || null, String(prod.id), prod.barcode || '']
-            );
-            db.prepare('UPDATE products SET synced = 1 WHERE id = ?').run(item.product_id);
-
-            // Real-time write to novafreshmart_inventory_ledger
-            const totalQty = (Number(item.qty_received) || 0) + (Number(item.free_qty) || 0);
-            const cost = Number(item.effective_cost || item.unit_cost || 0);
-            const nowSriLanka = getSriLankaNowString();
-            await pool.query(`
-              INSERT INTO novafreshmart_inventory_ledger 
-                (product_id, transaction_type, reference_id, qty_change, balance_after, unit_cost, notes, created_by, created_at)
-              VALUES (?, 'GRN', ?, ?, ?, ?, ?, ?, ?)
-            `, [
-              String(item.product_id),
-              grnRemoteId,
-              totalQty,
-              Number(prod.stock || 0),
-              cost,
-              `GRN-${grnId} Approved by ${approvedBy || 'Admin'}${item.free_qty > 0 ? ` (+${item.free_qty} Free Bonus)` : ''}`,
-              approvedBy || 'Admin',
-              nowSriLanka
-            ]).catch((e: any) => console.warn('[approve-grn] ledger insert error:', e.message));
-            try {
-              db.prepare('UPDATE inventory_ledger SET synced = 1 WHERE reference_id = ? AND product_id = ?').run(grnRow?.po_id || grnId, item.product_id);
-            } catch (_) {}
-          }
-        }
-
-        for (const bid of createdBatchIds) {
-          await pushBatchRowToRemote(bid);
-        }
-
-        // 2. Update GRN status on MariaDB
-        if (grnRow) {
-          await pool.query(
-            `INSERT INTO novafreshmart_grn (id, po_id, supplier_id, total_cost, received_at, status, approved_by, supplier_invoice_no, received_by, items_json)
-             VALUES (?, ?, ?, ?, ?, 'APPROVED', ?, ?, ?, ?)
-             ON DUPLICATE KEY UPDATE status = 'APPROVED', approved_by = VALUES(approved_by), total_cost = VALUES(total_cost)`,
-            [
-              grnRemoteId,
-              grnRow.po_id ? `PO-${grnRow.po_id}` : null,
-              grnRow.supplier_id ? `SUP-${grnRow.supplier_id}` : null,
-              Number(grnRow.total_cost || grnRow.total_amount || 0),
-              grnRow.received_at || new Date().toISOString().slice(0, 19).replace('T', ' '),
-              approvedBy || 'Admin',
-              grnRow.supplier_invoice_no || null,
-              grnRow.received_by || null,
-              grnRow.items_json || null
-            ]
-          );
-          db.prepare('UPDATE grn SET synced = 1, remote_id = ? WHERE id = ?').run(grnRemoteId, grnId);
-        }
-
-        // 3. Update PO on MariaDB
-        if (grnRow?.po_id) {
-          await pool.query('UPDATE novafreshmart_purchase_orders SET status = "RECEIVED", updated_at = NOW() WHERE id = ?', [`PO-${grnRow.po_id}`]);
-          db.prepare('UPDATE purchase_orders SET synced = 1 WHERE id = ?').run(grnRow.po_id);
-        }
-
-        // 4. Bump catalog_last_updated so all other terminals pull new stock immediately
-        await pool.query("INSERT INTO novafreshmart_settings (key_name, value_text, updated_at) VALUES ('catalog_last_updated', NOW(), NOW()) ON DUPLICATE KEY UPDATE value_text = NOW(), updated_at = NOW()").catch(() => {});
-        console.log(`[approve-grn] Realtime pushed GRN #${grnId} and updated stock/ledger to MariaDB`);
-      }
-    } catch (e: any) {
-      console.warn('[approve-grn] Remote push warning (queued for offline sync):', e.message);
-    }
-
     broadcastCatalogUpdated();
-    setTimeout(() => runFullSync(db), 100);
+
+    // Push approved GRN stock/batches/ledger to remote MariaDB in the background so UI never freezes
+    void (async () => {
+      try {
+        const isOnline = await checkRemoteConnection(3000);
+        if (isOnline) {
+          const pool = getRemotePool();
+          const grnRow: any = db.prepare('SELECT * FROM grn WHERE id = ?').get(grnId);
+          const grnRemoteId = grnRow?.remote_id || `GRN-${grnId}`;
+          const CHUNK = 10;
+
+          for (let i = 0; i < itemsToSync.length; i += CHUNK) {
+            await Promise.all(itemsToSync.slice(i, i + CHUNK).map(async (item: any) => {
+              const prod: any = db.prepare('SELECT * FROM products WHERE id = ?').get(item.product_id);
+              if (!prod) return;
+              await pool.query(
+                `UPDATE novafreshmart_products 
+                 SET stock=?, cost_price=CASE WHEN ?>0 THEN ? ELSE cost_price END, price=CASE WHEN ?>0 THEN ? ELSE price END, wholesale_price=CASE WHEN ?>0 THEN ? ELSE wholesale_price END, expiry_date=COALESCE(?, expiry_date), updated_at=NOW() 
+                 WHERE id=? OR (barcode=? AND barcode IS NOT NULL AND barcode!='')`,
+                [prod.stock, prod.cost_price || 0, prod.cost_price || 0, prod.price || 0, prod.price || 0, prod.wholesale_price || 0, prod.wholesale_price || 0, prod.expiry_date || null, String(prod.id), prod.barcode || '']
+              ).catch(() => {});
+              db.prepare('UPDATE products SET synced = 1 WHERE id = ?').run(item.product_id);
+
+              const totalQty = (Number(item.qty_received) || 0) + (Number(item.free_qty) || 0);
+              const cost = Number(item.effective_cost || item.unit_cost || 0);
+              const nowSriLanka = getSriLankaNowString();
+              await pool.query(`
+                INSERT INTO novafreshmart_inventory_ledger 
+                  (product_id, transaction_type, reference_id, qty_change, balance_after, unit_cost, notes, created_by, created_at)
+                VALUES (?, 'GRN', ?, ?, ?, ?, ?, ?, ?)
+              `, [
+                String(item.product_id),
+                grnRemoteId,
+                totalQty,
+                Number(prod.stock || 0),
+                cost,
+                `GRN-${grnId} Approved by ${approvedBy || 'Admin'}${item.free_qty > 0 ? ` (+${item.free_qty} Free Bonus)` : ''}`,
+                approvedBy || 'Admin',
+                nowSriLanka
+              ]).catch((e: any) => console.warn('[approve-grn] ledger insert error:', e.message));
+              try {
+                db.prepare('UPDATE inventory_ledger SET synced = 1 WHERE reference_id = ? AND product_id = ?').run(grnRow?.po_id || grnId, item.product_id);
+              } catch (_) {}
+            }));
+          }
+
+          for (let i = 0; i < createdBatchIds.length; i += CHUNK) {
+            await Promise.all(createdBatchIds.slice(i, i + CHUNK).map(bid => pushBatchRowToRemote(bid).catch(() => {})));
+          }
+
+          if (grnRow) {
+            await pool.query(
+              `INSERT INTO novafreshmart_grn (id, po_id, supplier_id, total_cost, received_at, status, approved_by, supplier_invoice_no, received_by, items_json)
+               VALUES (?, ?, ?, ?, ?, 'APPROVED', ?, ?, ?, ?)
+               ON DUPLICATE KEY UPDATE status = 'APPROVED', approved_by = VALUES(approved_by), total_cost = VALUES(total_cost)`,
+              [
+                grnRemoteId,
+                grnRow.po_id ? `PO-${grnRow.po_id}` : null,
+                grnRow.supplier_id ? `SUP-${grnRow.supplier_id}` : null,
+                Number(grnRow.total_cost || grnRow.total_amount || 0),
+                grnRow.received_at || new Date().toISOString().slice(0, 19).replace('T', ' '),
+                approvedBy || 'Admin',
+                grnRow.supplier_invoice_no || null,
+                grnRow.received_by || null,
+                grnRow.items_json || null
+              ]
+            ).catch(() => {});
+            db.prepare('UPDATE grn SET synced = 1, remote_id = ? WHERE id = ?').run(grnRemoteId, grnId);
+          }
+
+          if (grnRow?.po_id) {
+            await pool.query('UPDATE novafreshmart_purchase_orders SET status = "RECEIVED", updated_at = NOW() WHERE id = ?', [`PO-${grnRow.po_id}`]).catch(() => {});
+            db.prepare('UPDATE purchase_orders SET synced = 1 WHERE id = ?').run(grnRow.po_id);
+          }
+
+          await pool.query("INSERT INTO novafreshmart_settings (key_name, value_text, updated_at) VALUES ('catalog_last_updated', NOW(), NOW()) ON DUPLICATE KEY UPDATE value_text = NOW(), updated_at = NOW()").catch(() => {});
+          console.log(`[approve-grn] Realtime pushed GRN #${grnId} and updated stock/ledger to MariaDB`);
+        }
+      } catch (e: any) {
+        console.warn('[approve-grn] Remote push warning (queued for offline sync):', e.message);
+      } finally {
+        setTimeout(() => runFullSync(db), 100);
+      }
+    })();
+
     return result;
   } catch (err: any) {
     console.error('Error in approve-grn:', err);

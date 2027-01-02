@@ -15,9 +15,13 @@ export default function InventoryLedgerView({ products, loadProducts, onRestock,
   useEffect(() => {
     loadLedger()
 
+    let syncTimer: any = null
     const handleSync = () => {
-      loadLedger()
-      if (typeof loadProducts === 'function') loadProducts()
+      if (syncTimer) clearTimeout(syncTimer)
+      syncTimer = setTimeout(() => {
+        loadLedger()
+        if (typeof loadProducts === 'function') loadProducts()
+      }, 350)
     }
 
     // @ts-ignore
@@ -29,6 +33,7 @@ export default function InventoryLedgerView({ products, loadProducts, onRestock,
     window.addEventListener('focus', handleSync)
 
     return () => {
+      if (syncTimer) clearTimeout(syncTimer)
       // @ts-ignore
       window.ipcRenderer?.off('sync-data-updated', handleSync)
       // @ts-ignore

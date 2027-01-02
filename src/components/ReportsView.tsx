@@ -117,8 +117,12 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
     if (datePeriod === 'custom' && (!customStart || !customEnd)) return;
     loadLiveInvoicesAndMovements();
 
+    let syncTimer: any = null;
     const handleSync = () => {
-      loadAllReportData(true);
+      if (syncTimer) clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => {
+        loadAllReportData(true);
+      }, 500);
     };
     const livePoll = setInterval(() => {
       loadLiveInvoicesAndMovements();
@@ -133,6 +137,7 @@ export default function ReportsView({ invoices: initialInvoices = [], products =
 
     return () => {
       clearInterval(livePoll);
+      if (syncTimer) clearTimeout(syncTimer);
       // @ts-ignore
       window.ipcRenderer?.off('sync-data-updated', handleSync);
       // @ts-ignore
